@@ -1,0 +1,245 @@
+"""视频探测与色彩正确的帧解码。
+
+色彩是首要保证：
+- 用 ffprobe 读取流的矩阵(color_space)、传递函数(color_transfer)、
+  基色(color_primaries)、范围(color_range)、旋转等元数据。
+- SDR 视频：PyAV 解码 + reformat(rgb24)，libswscale 依据帧元数据选对矩阵与范围。
+- HDR 视频（PQ: smpte2084 / HLG: arib-std-b67）：FFmpeg CLI 的 zscale→linear
+  + tonemap(hable) + zscale→bt709 链路做色调映射。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+
+import numpy as np
+
+from .imageload import downscale_array
+
+FFMPEG = os.environ.get("PHOTOCULL_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE = os.environ.get("PHOTOCULL_FFPROBE") or shutil.which("ffprobe") or "ffprobe"
+
+PLAYBACK_MAX_WIDTH = int(os.environ.get("PHOTOCULL_PLAYBACK_MAX", "1920"))
+POSTER_MAX_WIDTH = int(os.environ.get("PHOTOCULL_POSTER_MAX", "1280"))
+
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+_MATRIX_OK = {"bt709", "bt470bg", "smpte170m", "smpte240m", "fcc",
+              "bt2020nc", "bt2020c"}
+_TRANSFER_OK = {"bt709", "bt470bg", "smpte170m", "smpte240m", "bt2020-10",
+                "bt2020-12", "smpte2084", "arib-std-b67", "linear",
+                "iec61966-2-1"}
+_PRIMARIES_OK = {"bt709", "bt2020", "bt470bg", "smpte170m", "smpte240m"}
+
+
+def _run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, **kw)
+
+
+def _parse_fps(v) -> float:
+    if not v:
+        return 0.0
+    try:
+        if "/" in str(v):
+            a, b = str(v).split("/")
+            a, b = float(a), float(b)
+            return a / b if b else 0.0
+        return float(v)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _parse_rotation(side_data) -> int:
+    if not side_data:
+        return 0
+    for sd in side_data:
+        if sd.get("side_data_type") == "Display Matrix":
+            r = int(round(sd.get("rotation", 0)))
+            r %= 360
+            if r < 0:
+                r += 360
+            # 归一化到 0/90/180/270
+            r = int(round(r / 90.0)) * 90 % 360
+            return r
+    return 0
+
+
+def probe_video(path: str) -> dict:
+    r = _run([FFPROBE, "-v", "error", "-print_format", "json",
+              "-show_streams", "-show_format", str(path)])
+    if r.returncode != 0:
+        raise RuntimeError("ffprobe 读取失败：" +
+                           r.stderr.decode("utf-8", "replace")[:200])
+    data = json.loads(r.stdout.decode("utf-8", "replace"))
+    v = None
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video":
+            v = s
+            break
+    if v is None:
+        raise RuntimeError("文件中没有视频流")
+    fmt = data.get("format", {})
+    width = int(v.get("width") or 0)
+    height = int(v.get("height") or 0)
+    fps = _parse_fps(v.get("avg_frame_rate") or v.get("r_frame_rate")) or 30.0
+    try:
+        duration = float(v.get("duration") or fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    nb = v.get("nb_frames")
+    nb_frames = int(nb) if nb is not None and str(nb).lstrip("-").isdigit() else 0
+    transfer = v.get("color_transfer")
+    is_hdr = transfer in ("smpte2084", "arib-std-b67")
+    return {
+        "path": str(path), "width": width, "height": height,
+        "pix_fmt": v.get("pix_fmt"), "codec": v.get("codec_name"),
+        "color_space": v.get("color_space"),
+        "color_transfer": transfer,
+        "color_primaries": v.get("color_primaries"),
+        "color_range": v.get("color_range"),
+        "fps": fps, "duration": duration, "nb_frames": nb_frames,
+        "rotation": _parse_rotation(v.get("side_data_list")),
+        "is_hdr": is_hdr,
+    }
+
+
+def output_size(meta: dict, max_width: int | None = None) -> tuple[int, int]:
+    w, h = meta["width"], meta["height"]
+    if max_width and w > max_width:
+        h = max(2, round(h * max_width / w))
+        h -= h % 2
+        w = max_width - (max_width % 2)
+    return w, h
+
+
+def build_color_filter(meta: dict, max_width: int | None = None) -> str:
+    """返回以 zscale 为核心的色彩转换滤镜链，末尾 pack 为 rgb24。"""
+    rin = ("pc" if meta.get("color_range") in ("pc", "full", "jpeg") else "tv")
+
+    matrix = meta.get("color_space")
+    min_ = matrix if matrix in _MATRIX_OK else (
+        "bt2020nc" if (meta.get("is_hdr") or
+                      meta.get("color_transfer") in ("bt2020-10", "bt2020-12"))
+        else ("bt709" if (meta.get("height") or 1080) >= 720 else "bt470bg"))
+
+    transfer = meta.get("color_transfer")
+    tin = transfer if transfer in _TRANSFER_OK else "bt709"
+
+    primaries = meta.get("color_primaries")
+    pin = primaries if primaries in _PRIMARIES_OK else (
+        "bt2020" if min_ in ("bt2020nc", "bt2020c") else "bt709")
+
+    size = ""
+    if max_width and meta["width"] > max_width:
+        size = f"w={max_width}:h=-2:"
+
+    if meta.get("is_hdr"):
+        # HDR -> 线性 bt709 -> 色调映射 -> bt709 sRGB
+        return (f"zscale={size}rin={rin}:min={min_}:tin={tin}:pin={pin}"
+                f":t=linear:m=bt709:p=bt709:r=full,"
+                f"tonemap=hable,"
+                f"zscale=tin=linear:min=bt709:pin=bt709"
+                f":t=bt709:m=bt709:p=bt709:r=full,format=rgb24")
+    return (f"zscale={size}rin={rin}:min={min_}:tin={tin}:pin={pin}"
+            f":r=full:m=bt709:t=bt709:p=bt709,format=rgb24")
+
+
+def _read_rgb_bytes_cli(path, meta, start_time, max_width=None):
+    """启动一个顺序解码进程，返回 (proc, w, h, frame_bytes)。"""
+    vf = build_color_filter(meta, max_width)
+    cmd = [FFMPEG, "-v", "error", "-ss", f"{start_time:.4f}", "-i", str(path),
+           "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo",
+           "-pix_fmt", "rgb24", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL,
+                            creationflags=_CREATE_NO_WINDOW)
+    w, h = output_size(meta, max_width)
+    return proc, w, h, w * h * 3
+
+
+def decode_frame_pyav(path, meta, t, max_width=None) -> np.ndarray | None:
+    """SDR：PyAV 精确 seek 并解码单帧，返回 (H, W, 3) uint8 sRGB 数组。"""
+    import av
+    try:
+        c = av.open(str(path))
+        vs = c.streams.video[0]
+        tb = float(vs.time_base)
+        c.seek(int(t / tb), stream=vs)
+        for frame in c.decode(vs):
+            arr = frame.reformat(format="rgb24").to_ndarray(format="rgb24")
+            arr = np.ascontiguousarray(arr).copy()
+            if max_width and meta["width"] > max_width:
+                arr = downscale_array(arr, max_width)
+            c.close()
+            return arr
+        c.close()
+    except Exception:
+        return None
+    return None
+
+
+def decode_frame_cli(path, meta, t, max_width=None) -> np.ndarray | None:
+    """HDR：FFmpeg CLI 单帧（zscale+tonemap）。"""
+    vf = build_color_filter(meta, max_width)
+    cmd = [FFMPEG, "-v", "error", "-ss", f"{t:.4f}", "-i", str(path),
+           "-frames:v", "1", "-an", "-sn", "-dn", "-vf", vf,
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    r = _run(cmd)
+    if r.returncode != 0:
+        return None
+    w, h = output_size(meta, max_width)
+    need = w * h * 3
+    data = r.stdout[:need]
+    if len(data) < need:
+        return None
+    return np.frombuffer(data, dtype=np.uint8).reshape(h, w, 3)
+
+
+def decode_single_frame(path, meta, t, max_width=None) -> np.ndarray | None:
+    """解码单帧（SDR 精确 seek；HDR 走 CLI）。"""
+    if meta.get("is_hdr"):
+        return decode_frame_cli(path, meta, t, max_width)
+    return decode_frame_pyav(path, meta, t, max_width)
+
+
+def iter_frames(path, meta, start_time=0.0, max_width=None):
+    """顺序产出 (pts_seconds, rgb_uint8_array)。SDR 用 PyAV，HDR 用 CLI。"""
+    if meta.get("is_hdr"):
+        proc, w, h, fbytes = _read_rgb_bytes_cli(path, meta, start_time, max_width)
+        fps = meta.get("fps") or 30.0
+        i = 0
+        try:
+            while True:
+                chunk = proc.stdout.read(fbytes)
+                if len(chunk) < fbytes:
+                    break
+                arr = np.frombuffer(chunk, dtype=np.uint8).reshape(h, w, 3).copy()
+                yield (start_time + i / fps, arr)
+                i += 1
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return
+
+    import av
+    c = av.open(str(path))
+    vs = c.streams.video[0]
+    tb = float(vs.time_base)
+    c.seek(int(start_time / tb), stream=vs)
+    try:
+        for frame in c.decode(vs):
+            if max_width and meta["width"] > max_width:
+                w, h = output_size(meta, max_width)
+                arr = frame.reformat(width=w, height=h,
+                                     format="rgb24").to_ndarray(format="rgb24")
+            else:
+                arr = frame.reformat(format="rgb24").to_ndarray(format="rgb24")
+            pts = float(frame.time) if frame.time is not None else (float(frame.pts) * tb)
+            yield (pts, np.ascontiguousarray(arr).copy())
+    finally:
+        c.close()
