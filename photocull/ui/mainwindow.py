@@ -53,6 +53,16 @@ def _fmt_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def _fmt_time_ff(sec: float, fps: float) -> str:
+    """分:秒:帧 格式。"""
+    fps = max(1, int(round(fps)))
+    total = max(0, int(round(sec * fps)))
+    f = total % fps
+    s = (total // fps) % 60
+    m = total // (fps * 60)
+    return f"{m:02d}:{s:02d}:{f:02d}"
+
+
 def _fmt_size(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
@@ -197,6 +207,7 @@ class MainWindow(QMainWindow):
         self.settings = get_settings()
         i18n.set_lang(self.settings.get("language", "zh"))
         self.ratings = get_ratings()
+        imageload.set_wb(self.settings.get("raw_wb", "camera"))
 
         self.max_memory = max_memory if max_memory is not None else self.settings.get("max_memory")
         self.preload_ahead = self.settings.get("preload_ahead", 100)
@@ -265,10 +276,20 @@ class MainWindow(QMainWindow):
         self.splitter_v.setStretchFactor(0, 1)
         self.splitter_v.setStretchFactor(1, 1)
 
-        # 垂直：查看器 / 胶片条
+        # 垂直：查看器 / 进度条 / 胶片条
         self.splitter = QSplitter(Qt.Vertical)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.splitter_v)
+
+        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setFixedHeight(18)
+        self.seek_slider.setEnabled(False)
+        self._seeking = False
+        self.seek_slider.sliderPressed.connect(self._on_seek_pressed)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        self.seek_slider.sliderReleased.connect(self._on_seek_released)
+        self.splitter.addWidget(self.seek_slider)
 
         self.filmstrip = QListWidget()
         self.filmstrip.setViewMode(QListWidget.IconMode)
@@ -364,6 +385,48 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self._rating_label)
         self.statusBar().addPermanentWidget(self._mem_label)
         self.statusBar().addPermanentWidget(self._status_time)
+        self._retranslate()
+
+    def _retranslate(self):
+        t = i18n.t
+        self.setWindowTitle(t("照片视频筛选器 PhotoCull", "PhotoCull"))
+        self._act_open.setText(t("打开文件夹", "Open Folder"))
+        self._act_play.setText(t("▶ 播放", "▶ Play"))
+        self._act_slower.setText(t("减速", "Slower"))
+        self._act_faster.setText(t("加速", "Faster"))
+        self._act_compare.setText(t("对比 C", "Compare C"))
+        self._act_grid.setText(t("网格 G", "Grid G"))
+        self._act_hist.setText(t("直方图 H", "Histogram H"))
+        self._act_clip.setText(t("过曝 B", "Clip B"))
+        self._act_loupe.setText(t("放大镜 M", "Loupe M"))
+        self._act_zoomout.setText(t("缩小 -", "Zoom -"))
+        self._act_fit.setText(t("适应 0", "Fit 0"))
+        self._act_zoomin.setText(t("放大 +", "Zoom +"))
+        self._act_rot.setText(t("旋转 R", "Rotate R"))
+        self._act_undo.setText(t("撤销 Z", "Undo Z"))
+        self._act_delete.setText(t("删除 Del", "Delete Del"))
+        self._act_export.setText(t("导出", "Export"))
+        self._act_rename.setText(t("重命名", "Rename"))
+        self._act_settings.setText(t("设置", "Settings"))
+        self._act_help.setText(t("帮助 F1", "Help F1"))
+        for i, act in enumerate(self._class_actions, start=1):
+            nm = self.classifier.folder_name(str(i))
+            act.setText(f"{nm} [{i}]" if nm.strip() else "")
+            act.setVisible(bool(nm.strip()))
+        si = self._act_sort.currentIndex()
+        self._act_sort.blockSignals(True)
+        self._act_sort.clear()
+        self._act_sort.addItems([t("按文件名", "By name"), t("按拍摄时间", "By date"),
+                                 t("按大小", "By size"), t("按修改时间", "By mtime")])
+        self._act_sort.setCurrentIndex(si)
+        self._act_sort.blockSignals(False)
+        fi = self._act_filter.currentIndex()
+        self._act_filter.blockSignals(True)
+        self._act_filter.clear()
+        self._act_filter.addItems([t("全部", "All"), t("照片", "Photos"), t("视频", "Videos"),
+                                   t("未评级", "Unrated"), t("已评级", "Rated")])
+        self._act_filter.setCurrentIndex(fi)
+        self._act_filter.blockSignals(False)
 
     def _apply_settings_to_ui(self):
         s = self.settings
@@ -622,6 +685,8 @@ class MainWindow(QMainWindow):
         self._status_main.setText(text)
 
     def _show_image(self, item: FileItem):
+        self.seek_slider.setEnabled(False)
+        self.seek_slider.setValue(0)
         img = self.cache.get(item.path)
         if img is not None:
             self._display_image(img, item)
@@ -649,6 +714,9 @@ class MainWindow(QMainWindow):
             return
         self._cur_meta = meta
         self._cur_rotation = meta.get("rotation", 0)
+        self.seek_slider.setEnabled(True)
+        self.seek_slider.setRange(0, max(1, int((meta.get("duration") or 0) * 1000)))
+        self.seek_slider.setValue(0)
         poster = self.posters.get(item.path)
         self.player.load(meta, poster)
         self._speed_label.setText("1.0x")
@@ -738,8 +806,27 @@ class MainWindow(QMainWindow):
 
     def _on_position(self, sec: float):
         dur = self._cur_meta.get("duration", 0) if self._cur_meta else 0
+        fps = self._cur_meta.get("fps", 30) if self._cur_meta else 30
         self._status_time.setText(
-            f"{_fmt_time(sec)} / {_fmt_time(dur)}   {self.player.speed():.2f}x")
+            f"{_fmt_time_ff(sec, fps)} / {_fmt_time_ff(dur, fps)}   {self.player.speed():.2f}x")
+        if not self._seeking:
+            self.seek_slider.setValue(int(sec * 1000))
+
+    def _on_seek_pressed(self):
+        self._seeking = True
+        self._seek_was_playing = self.player.is_playing()
+
+    def _on_seek_moved(self, val):
+        if self._cur_meta:
+            fps = self._cur_meta.get("fps", 30)
+            self._status_time.setText(
+                f"{_fmt_time_ff(val / 1000.0, fps)} / {_fmt_time_ff(self._cur_meta.get('duration', 0), fps)}")
+
+    def _on_seek_released(self):
+        t = self.seek_slider.value() / 1000.0
+        self._seeking = False
+        if self._is_video():
+            self.player.seek(t, keep_playing=getattr(self, "_seek_was_playing", False))
 
     def _on_play_state(self, playing: bool):
         self._act_play.setText(i18n.t("⏸ 暂停", "⏸ Pause") if playing else i18n.t("▶ 播放", "▶ Play"))
@@ -788,6 +875,8 @@ class MainWindow(QMainWindow):
     def classify(self, key: int):
         if self.index < 0 or self.index >= len(self.items):
             return
+        if str(key) not in self.classifier.folders:
+            return  # 未定义的分类文件夹，忽略该键
         item = self.items[self.index]
         self.player.stop()
         newpath = None
@@ -980,6 +1069,26 @@ class MainWindow(QMainWindow):
             nm = LABEL_ZH.get(lbl, lbl) if i18n.lang() == "zh" else LABEL_EN.get(lbl, lbl)
             txt = (txt + " " + nm).strip()
         self._rating_label.setText(txt)
+
+    def cycle_raw_wb(self):
+        """循环切换 RAW 白平衡：相机 → 自动 → 日光。"""
+        if self.index < 0 or self.items[self.index].is_video:
+            return
+        item = self.items[self.index]
+        if not item.is_raw:
+            return
+        modes = ["camera", "auto", "daylight"]
+        cur = imageload.get_wb()
+        nxt = modes[(modes.index(cur) + 1) % len(modes)]
+        imageload.set_wb(nxt)
+        self.settings.set("raw_wb", nxt)
+        self.settings.save()
+        self.cache.remove(item.path)
+        self.preloader.submit_image(0, item.path)
+        labels = {"camera": i18n.t("相机白平衡", "Camera WB"),
+                  "auto": i18n.t("自动白平衡", "Auto WB"),
+                  "daylight": i18n.t("日光白平衡", "Daylight WB")}
+        self._set_status(f"{item.name} · {labels[nxt]}")
 
     # ---------------- 对比模式 ----------------
     def toggle_compare(self):
@@ -1314,13 +1423,9 @@ class MainWindow(QMainWindow):
             self.settings.set("shortcuts", merged)
             self.settings.save()
         self.classifier.folders = {k: v for k, v in folders.items() if v}
-        for i, act in enumerate(self._class_actions, start=1):
-            nm = self.classifier.folder_name(str(i))
-            act.setText(f"{nm} [{i}]" if nm.strip() else "")
-            act.setVisible(bool(nm.strip()))
-        if i18n.lang() != ("zh" if lang.currentData() == "zh" else "en"):
-            i18n.set_lang(lang.currentData())
-        self._set_status(i18n.t("设置已保存，部分改动重启后生效", "Saved (some need restart)"))
+        i18n.set_lang(lang.currentData())
+        self._retranslate()
+        self._set_status(i18n.t("设置已保存", "Saved"))
 
     # ---------------- 帮助 ----------------
     def show_help(self):
@@ -1359,6 +1464,7 @@ class MainWindow(QMainWindow):
             "+ / - / 0     缩放 / 适应窗口\n"
             "Ctrl+1        100% 实际像素\n"
             "R             旋转 90°\n"
+            "W             RAW 白平衡切换（相机→自动→日光）\n"
             "F11 / Esc     全屏 / 退出\n"
             "Ctrl+O        打开文件夹\n"
             "Ctrl+E        导出清单\n"
@@ -1386,6 +1492,7 @@ class MainWindow(QMainWindow):
             "+ / - / 0    zoom / fit\n"
             "Ctrl+1       100%\n"
             "R            rotate\n"
+            "W            RAW white balance\n"
             "F11 / Esc    fullscreen\n"
             "Ctrl+O       open\n"
             "Ctrl+E       export\n"
@@ -1489,9 +1596,15 @@ class MainWindow(QMainWindow):
         if self._matches(event, "burst"):
             self.toggle_burst(); return
 
-        # 分类 1-9
-        if not ctrl and not alt and Qt.Key_1 <= k <= Qt.Key_9:
-            self.classify(k - Qt.Key_1 + 1); return
+        if k == Qt.Key_W and not ctrl and not alt:
+            self.cycle_raw_wb(); return
+
+        # 分类 1-9（含小键盘数字，NumLock 开）
+        if not ctrl and not alt:
+            ki = int(k)
+            if 0x31 <= ki <= 0x39:
+                self.classify(ki - 0x30)
+                return
 
         # 视频控制（固定键）
         if k == Qt.Key_J and self._is_video():

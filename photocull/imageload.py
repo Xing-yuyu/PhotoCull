@@ -10,6 +10,17 @@ from PySide6.QtGui import QImage
 from . import color, formats, rawdecode
 from .imgutil import np_to_qimage
 
+_wb = "camera"  # camera | auto | daylight
+
+
+def set_wb(mode: str):
+    global _wb
+    _wb = mode if mode in ("camera", "auto", "daylight") else "camera"
+
+
+def get_wb() -> str:
+    return _wb
+
 
 def load_image(path: str | Path):
     """解码为 sRGB QImage。返回 (QImage|None, info_dict)。"""
@@ -19,7 +30,7 @@ def load_image(path: str | Path):
             "color": "sRGB", "category": cat}
 
     if cat == "raw":
-        arr = rawdecode.load_raw_array(path)
+        arr = rawdecode.load_raw_array(path, wb=_wb)
         info["width"], info["height"] = arr.shape[1], arr.shape[0]
         info["format"] = "RAW (libraw)"
         info["color"] = "sRGB · 相机白平衡"
@@ -61,7 +72,7 @@ def load_thumbnail(path: str | Path, size: int = 256) -> QImage | None:
         if cat == "raw":
             arr = rawdecode.load_raw_thumb_array(path)
             if arr is None:
-                arr = rawdecode.load_raw_array(path)
+                arr = rawdecode.load_raw_array(path, wb=_wb)
         elif cat == "image":
             with Image.open(path) as img:
                 img.draft("RGB", (size * 2, size * 2))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -14,16 +15,22 @@ except Exception:  # pragma: no cover
     HAS_RAWPY = False
 
 
-def load_raw_array(path: str, use_camera_wb: bool = True) -> np.ndarray:
-    """解码 RAW 为 (H, W, 3) uint8 sRGB 数组。使用相机白平衡，色彩接近机内直出。"""
+def load_raw_array(path: str, wb: str = "camera") -> np.ndarray:
+    """解码 RAW 为 (H, W, 3) uint8 sRGB 数组。
+
+    wb: "camera" 相机白平衡 / "auto" 自动（灰世界）/ "daylight" 日光。
+    DNG（如 Pocket4K CinemaDNG）允许自动亮度校准以得到正确曝光。
+    """
     if not HAS_RAWPY:
         raise RuntimeError("未安装 rawpy，无法解码 RAW")
+    is_dng = Path(path).suffix.lower() == ".dng"
     with rawpy.imread(str(path)) as raw:
         rgb = raw.postprocess(
-            use_camera_wb=use_camera_wb,
+            use_camera_wb=(wb == "camera"),
+            use_auto_wb=(wb == "auto"),
             output_color=rawpy.ColorSpace.sRGB,
             gamma=(2.222, 4.5),
-            no_auto_bright=True,
+            no_auto_bright=(not is_dng),
             output_bps=8,
             user_flip=0,
         )

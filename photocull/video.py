@@ -48,6 +48,7 @@ _PRIMARIES_OK = {"bt709", "bt2020", "bt470bg", "smpte170m", "smpte240m"}
 
 
 def _run(cmd, **kw):
+    kw.setdefault("creationflags", _CREATE_NO_WINDOW)
     return subprocess.run(cmd, capture_output=True, **kw)
 
 
@@ -222,40 +223,61 @@ def decode_single_frame(path, meta, t, max_width=None) -> np.ndarray | None:
 
 
 def iter_frames(path, meta, start_time=0.0, max_width=None):
-    """顺序产出 (pts_seconds, rgb_uint8_array)。SDR 用 PyAV，HDR 用 CLI。"""
-    if meta.get("is_hdr"):
-        proc, w, h, fbytes = _read_rgb_bytes_cli(path, meta, start_time, max_width)
-        fps = meta.get("fps") or 30.0
-        i = 0
-        try:
-            while True:
-                chunk = proc.stdout.read(fbytes)
-                if len(chunk) < fbytes:
-                    break
-                arr = np.frombuffer(chunk, dtype=np.uint8).reshape(h, w, 3).copy()
-                yield (start_time + i / fps, arr)
-                i += 1
-        finally:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        return
+    """顺序产出 (pts_seconds, rgb_uint8_array)。
 
-    import av
-    c = av.open(str(path))
-    vs = c.streams.video[0]
-    tb = float(vs.time_base)
-    c.seek(int(start_time / tb), stream=vs)
+    统一走 FFmpeg CLI（-hwaccel auto 自动选 GPU/CPU），用关键帧索引精确定位，
+    跳过 start_time 之前的帧，避免暂停/跳转后回帧。
+    """
+    kf = _keyframe_before(meta, start_time)
+    proc, w, h, fbytes = _read_rgb_bytes_cli(path, meta, kf, max_width)
+    fps = meta.get("fps") or 30.0
+    i = 0
     try:
-        for frame in c.decode(vs):
-            if max_width and meta["width"] > max_width:
-                w, h = output_size(meta, max_width)
-                arr = frame.reformat(width=w, height=h,
-                                     format="rgb24").to_ndarray(format="rgb24")
-            else:
-                arr = frame.reformat(format="rgb24").to_ndarray(format="rgb24")
-            pts = float(frame.time) if frame.time is not None else (float(frame.pts) * tb)
-            yield (pts, np.ascontiguousarray(arr).copy())
+        while True:
+            chunk = proc.stdout.read(fbytes)
+            if len(chunk) < fbytes:
+                break
+            pts = kf + i / fps
+            if pts >= start_time - 0.0005:
+                arr = np.frombuffer(chunk, dtype=np.uint8).reshape(h, w, 3).copy()
+                yield (pts, arr)
+            i += 1
     finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+_keyframe_cache: dict = {}
+
+
+def _build_keyframes(path) -> list:
+    import av
+    kfs = [0.0]
+    try:
+        c = av.open(str(path))
+        vs = c.streams.video[0]
+        tb = float(vs.time_base)
+        for pkt in c.demux(vs):
+            if pkt.is_keyframe and pkt.pts is not None:
+                kfs.append(pkt.pts * tb)
         c.close()
+    except Exception:
+        pass
+    return sorted(set(round(k, 4) for k in kfs))
+
+
+def _keyframe_before(meta, t: float) -> float:
+    path = meta["path"]
+    kfs = _keyframe_cache.get(path)
+    if kfs is None:
+        kfs = _build_keyframes(path)
+        _keyframe_cache[path] = kfs
+    best = 0.0
+    for k in kfs:
+        if k <= t:
+            best = k
+        else:
+            break
+    return best

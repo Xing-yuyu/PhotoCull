@@ -82,9 +82,14 @@ class VideoPlayer(QObject):
             return
         self._playing = False
         self._timer.stop()
+        # 精确记录暂停位置，避免继续播放时回帧
+        self._current = self._expected_position()
         self._cancel_playback()
         self._stop_audio()
         self.stateChanged.emit(False)
+
+    def _expected_position(self) -> float:
+        return self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
 
     def toggle(self):
         self.pause() if self._playing else self.play()
@@ -126,10 +131,7 @@ class VideoPlayer(QObject):
         self._speed = max(0.05, min(16.0, mult))
         if self._playing:
             self._start_clock()
-            if abs(self._speed - 1.0) > 0.01:
-                self._stop_audio()
-            else:
-                self._start_audio(self._current)
+            self._start_audio(self._current)  # 重启音频以匹配新速度
 
     def speed(self) -> float:
         return self._speed
@@ -180,8 +182,13 @@ class VideoPlayer(QObject):
     def _on_eof(self):
         self._playing = False
         self._timer.stop()
+        self._stop_audio()
         self.stateChanged.emit(False)
         self.ended.emit()
+        # 播放结束回到头部
+        self._current = 0.0
+        self.positionChanged.emit(0.0)
+        self._start_single_frame(0.0)
 
     # ---------------- 内部：解码线程 ----------------
     def _cancel_playback(self):
@@ -258,8 +265,7 @@ class VideoPlayer(QObject):
         meta = self._meta
         if not meta or not meta.get("has_audio") or meta.get("is_hdr"):
             return
-        if abs(self._speed - 1.0) > 0.01:
-            return  # 非 1x 倍速静音
+        speed = self._speed
         try:
             from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
         except Exception:
@@ -281,6 +287,8 @@ class VideoPlayer(QObject):
         self._audio_sink = sink
         self._audio_io = io
         gen = self._gen
+        # 倍速：把音频重采样到 48000/speed，再按 48000 播放 = speed 倍速
+        rate = max(1000, int(48000 / speed))
 
         def loop():
             try:
@@ -292,7 +300,7 @@ class VideoPlayer(QObject):
                     return
                 tb = float(astream.time_base)
                 c.seek(int(start_time / tb), stream=astream)
-                resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
+                resampler = AudioResampler(format="s16", layout="stereo", rate=rate)
                 for frame in c.decode(astream):
                     if gen != self._gen:
                         return
