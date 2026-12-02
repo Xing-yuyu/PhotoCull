@@ -24,6 +24,9 @@ def load_raw_array(path: str, wb: str = "camera") -> np.ndarray:
     if not HAS_RAWPY:
         raise RuntimeError("未安装 rawpy，无法解码 RAW")
     is_dng = Path(path).suffix.lower() == ".dng"
+    if is_dng and wb == "camera":
+        # CinemaDNG（如 Pocket4K）AsShotNeutral 常为 [1,1,1]，相机WB会偏绿，改用自动WB
+        wb = "auto"
     with rawpy.imread(str(path)) as raw:
         rgb = raw.postprocess(
             use_camera_wb=(wb == "camera"),

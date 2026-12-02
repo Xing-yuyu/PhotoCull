@@ -18,7 +18,7 @@ class Classifier:
         self.history: list[dict] = []  # {"src": str, "dst": str, "copy": bool}
 
     def folder_name(self, key) -> str:
-        return self.folders.get(str(key), str(key))
+        return self.folders.get(str(key), "")
 
     def target_dir(self, src_path: str | Path, key) -> Path:
         src = Path(src_path)

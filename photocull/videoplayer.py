@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import os
 import queue as qmod
+import subprocess
 import threading
 import time
 from collections import deque
@@ -18,6 +20,22 @@ from . import video
 from .imgutil import np_to_qimage
 
 MAX_FRAMES = 8
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def _atempo_chain(speed: float) -> str:
+    """atempo 滤波链：变速不变调（音高不变）。"""
+    speed = max(0.05, min(16.0, speed))
+    parts = []
+    s = speed
+    while s > 2.0:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        parts.append("atempo=0.5")
+        s /= 0.5
+    parts.append(f"atempo={s:.4f}")
+    return ",".join(parts)
 
 
 class VideoPlayer(QObject):
@@ -265,7 +283,6 @@ class VideoPlayer(QObject):
         meta = self._meta
         if not meta or not meta.get("has_audio") or meta.get("is_hdr"):
             return
-        speed = self._speed
         try:
             from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
         except Exception:
@@ -287,34 +304,31 @@ class VideoPlayer(QObject):
         self._audio_sink = sink
         self._audio_io = io
         gen = self._gen
-        # 倍速：把音频重采样到 48000/speed，再按 48000 播放 = speed 倍速
-        rate = max(1000, int(48000 / speed))
+        af = _atempo_chain(self._speed)  # 变速不变调
 
         def loop():
             try:
-                import av
-                from av.audio.resampler import AudioResampler
-                c = av.open(meta["path"])
-                astream = c.streams.audio[0] if c.streams.audio else None
-                if astream is None:
-                    return
-                tb = float(astream.time_base)
-                c.seek(int(start_time / tb), stream=astream)
-                resampler = AudioResampler(format="s16", layout="stereo", rate=rate)
-                for frame in c.decode(astream):
-                    if gen != self._gen:
-                        return
-                    for rf in resampler.resample(frame):
-                        if gen != self._gen:
-                            return
-                        data = np.ascontiguousarray(rf.to_ndarray()).tobytes()
-                        while gen == self._gen:
-                            try:
-                                self._audio_q.put(data, timeout=0.2)
-                                break
-                            except qmod.Full:
-                                pass
-                c.close()
+                cmd = [video.FFMPEG, "-v", "error", "-ss", f"{start_time:.4f}",
+                       "-i", meta["path"], "-vn", "-sn", "-dn", "-af", af,
+                       "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL,
+                                        creationflags=_NO_WINDOW)
+                while gen == self._gen:
+                    chunk = proc.stdout.read(16384)
+                    if not chunk:
+                        break
+                    while gen == self._gen:
+                        try:
+                            self._audio_q.put(chunk, timeout=0.2)
+                            break
+                        except qmod.Full:
+                            pass
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
             except Exception:
                 pass
 

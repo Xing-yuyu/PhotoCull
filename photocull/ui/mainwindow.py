@@ -686,6 +686,7 @@ class MainWindow(QMainWindow):
 
     def _show_image(self, item: FileItem):
         self.seek_slider.setEnabled(False)
+        self.seek_slider.setVisible(False)
         self.seek_slider.setValue(0)
         img = self.cache.get(item.path)
         if img is not None:
@@ -715,6 +716,7 @@ class MainWindow(QMainWindow):
         self._cur_meta = meta
         self._cur_rotation = meta.get("rotation", 0)
         self.seek_slider.setEnabled(True)
+        self.seek_slider.setVisible(True)
         self.seek_slider.setRange(0, max(1, int((meta.get("duration") or 0) * 1000)))
         self.seek_slider.setValue(0)
         poster = self.posters.get(item.path)
@@ -1132,6 +1134,10 @@ class MainWindow(QMainWindow):
         self.settings.save()
         if v:
             self._update_histogram(self.viewer.image())
+            self.hist_dlg.adjustSize()
+            x = self.x() + self.width() - self.hist_dlg.width() - 24
+            y = self.y() + self.height() - self.hist_dlg.height() - 24
+            self.hist_dlg.move(max(0, x), max(0, y))
 
     def toggle_clip(self):
         v = not self.settings.get("clip_warning", False)
