@@ -24,3 +24,24 @@ def qimage_nbytes(img: QImage) -> int:
     if img.isNull():
         return 0
     return img.sizeInBytes()
+
+
+def qimage_to_array(img: QImage) -> np.ndarray:
+    """QImage -> (H, W, 3) uint8 RGB 数组（深拷贝）。"""
+    img = img.convertToFormat(QImage.Format_RGB888)
+    w, h = img.width(), img.height()
+    bpl = img.bytesPerLine()
+    buf = img.constBits()
+    raw = np.frombuffer(buf, dtype=np.uint8) if buf is not None else None
+    if raw is None:
+        # 回退：通过 save 到内存再读
+        from PySide6.QtCore import QBuffer, QIODevice
+        ba = QBuffer()
+        ba.open(QIODevice.WriteOnly)
+        img.save(ba, "BMP")
+        data = bytes(ba.data())
+        import io
+        from PIL import Image as _PILImage
+        return np.asarray(_PILImage.open(io.BytesIO(data)).convert("RGB"))
+    arr = raw.reshape(h, bpl)[:, :w * 3].reshape(h, w, 3)
+    return np.ascontiguousarray(arr).copy()

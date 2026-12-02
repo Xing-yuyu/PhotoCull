@@ -1,8 +1,8 @@
-"""媒体查看器部件：缩放、平移、旋转、适应窗口。"""
+"""媒体查看器部件：缩放、平移、旋转、适应窗口，以及网格线、过曝警告、局部放大镜。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QTransform
 from PySide6.QtWidgets import QWidget
 
 
@@ -23,6 +23,11 @@ class MediaView(QWidget):
         self._drag_origin = None
         self._pan_origin = QPointF(0, 0)
         self._placeholder = "打开文件夹开始筛选\n（快捷键 H 查看帮助）"
+        self._grid = False
+        self._grid_type = "thirds"
+        self._clip_overlay: QImage | None = None
+        self._loupe = False
+        self._mouse = QPointF(0, 0)
 
     # ---------------- 属性 ----------------
     def image(self):
@@ -51,6 +56,26 @@ class MediaView(QWidget):
     def zoom_percent(self) -> float:
         return self.current_scale() * 100.0
 
+    def _transform(self) -> QTransform:
+        w = self._image.width() if self._image else 1
+        h = self._image.height() if self._image else 1
+        scale = self.current_scale()
+        t = QTransform()
+        t.translate(self.width() / 2 + self._pan.x(), self.height() / 2 + self._pan.y())
+        t.scale(scale, scale)
+        if self._rotation:
+            t.rotate(self._rotation)
+        t.translate(-w / 2, -h / 2)
+        return t
+
+    def image_coord_at(self, pos: QPointF) -> QPointF | None:
+        if not self._image:
+            return None
+        inv, ok = self._transform().inverted()
+        if not ok:
+            return None
+        return inv.map(pos)
+
     # ---------------- 设置内容 ----------------
     def set_image(self, img: QImage | None, rotation: int = 0):
         self._image = img
@@ -58,6 +83,7 @@ class MediaView(QWidget):
         if self._fit:
             self._zoom = 1.0
         self._pan = QPointF(0, 0)
+        self._clip_overlay = None
         self.update()
 
     def set_frame(self, img: QImage, rotation: int | None = None):
@@ -78,6 +104,7 @@ class MediaView(QWidget):
     def clear(self):
         self._image = None
         self._rotation = 0
+        self._clip_overlay = None
         self.update()
 
     def show_loading(self, text: str = "加载中…"):
@@ -90,6 +117,20 @@ class MediaView(QWidget):
         self._placeholder = text
         if not self._image:
             self.update()
+
+    # ---------------- 叠加层 ----------------
+    def set_grid(self, enabled: bool, grid_type: str = "thirds"):
+        self._grid = enabled
+        self._grid_type = grid_type
+        self.update()
+
+    def set_clip_overlay(self, overlay: QImage | None):
+        self._clip_overlay = overlay
+        self.update()
+
+    def set_loupe(self, enabled: bool):
+        self._loupe = enabled
+        self.update()
 
     # ---------------- 缩放 ----------------
     def set_fit(self):
@@ -149,6 +190,61 @@ class MediaView(QWidget):
         if self._rotation:
             p.rotate(self._rotation)
         p.drawImage(QPointF(-w / 2, -h / 2), self._image)
+        if self._clip_overlay is not None and not self._clip_overlay.isNull():
+            p.setOpacity(0.55)
+            p.drawImage(QPointF(-w / 2, -h / 2), self._clip_overlay)
+            p.setOpacity(1.0)
+        p.resetTransform()
+
+        if self._grid:
+            self._draw_grid(p)
+        if self._loupe:
+            self._draw_loupe(p)
+
+    def _draw_grid(self, p: QPainter):
+        r = self.rect()
+        pen = QPen(QColor(255, 255, 255, 70), 1)
+        p.setPen(pen)
+        if self._grid_type == "thirds":
+            for i in (1, 2):
+                x = r.width() * i / 3
+                y = r.height() * i / 3
+                p.drawLine(QPointF(x, 0), QPointF(x, r.height()))
+                p.drawLine(QPointF(0, y), QPointF(r.width(), y))
+        elif self._grid_type == "center":
+            p.drawLine(QPointF(r.width() / 2, 0), QPointF(r.width() / 2, r.height()))
+            p.drawLine(QPointF(0, r.height() / 2), QPointF(r.width(), r.height() / 2))
+        elif self._grid_type == "cross":
+            self._draw_grid_center(p)
+            p.drawLine(QPointF(r.width() / 2, 0), QPointF(r.width() / 2, r.height()))
+            p.drawLine(QPointF(0, r.height() / 2), QPointF(r.width(), r.height() / 2))
+
+    def _draw_grid_center(self, p: QPainter):
+        pass
+
+    def _draw_loupe(self, p: QPainter):
+        ic = self.image_coord_at(self._mouse)
+        if ic is None or not self._image:
+            return
+        size = 180
+        half = size // 2
+        src = QRectF(ic.x() - half, ic.y() - half, size, size)
+        # 裁剪到图像内
+        src = src.intersected(QRectF(0, 0, self._image.width(), self._image.height()))
+        if src.isEmpty():
+            return
+        dst = QRectF(self.width() - size - 12, 12, src.width(), src.height())
+        p.setPen(QPen(QColor(255, 255, 255, 180), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(dst)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        p.drawImage(dst, self._image, src)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        # 中心十字
+        p.setPen(QPen(QColor(255, 60, 60, 220), 1))
+        cx, cy = dst.center().x(), dst.center().y()
+        p.drawLine(QPointF(cx - 8, cy), QPointF(cx + 8, cy))
+        p.drawLine(QPointF(cx, cy - 8), QPointF(cx, cy + 8))
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -163,11 +259,12 @@ class MediaView(QWidget):
             self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, event):
+        self._mouse = event.position()
         if self._drag_origin is not None:
             d = event.position() - self._drag_origin
             self._pan = QPointF(self._pan_origin.x() + d.x(),
                                 self._pan_origin.y() + d.y())
-            self.update()
+        self.update()
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:

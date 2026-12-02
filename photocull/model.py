@@ -11,6 +11,7 @@ from . import formats
 class FileItem:
     path: str
     category: str = field(default="unknown")
+    date: float | None = field(default=None)  # 拍摄时间（epoch 秒），未知为 None
 
     def __post_init__(self):
         if self.category == "unknown":
@@ -18,6 +19,7 @@ class FileItem:
         p = Path(self.path)
         self.name = p.name
         self.dir = str(p.parent)
+        self.size = p.stat().st_size if p.exists() else 0
 
     @property
     def is_video(self) -> bool:

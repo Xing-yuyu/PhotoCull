@@ -77,6 +77,39 @@ def load_thumbnail(path: str | Path, size: int = 256) -> QImage | None:
         return None
 
 
+def load_raw_preview(path: str | Path) -> QImage | None:
+    """RAW 内嵌 JPEG 预览（快速），无则返回 None。"""
+    arr = rawdecode.load_raw_thumb_array(str(path))
+    if arr is None:
+        return None
+    return np_to_qimage(np.ascontiguousarray(arr))
+
+
+def read_date(path: str | Path) -> float | None:
+    """读取拍摄时间（EXIF DateTimeOriginal → epoch 秒）。失败返回 None。"""
+    import datetime
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            dt = None
+            for tag in (0x9003, 0x0132):
+                v = exif.get(tag)
+                if v:
+                    dt = str(v).strip()
+                    break
+            if dt:
+                dt = dt.replace("\x00", "").strip()
+                for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                            "%Y:%m:%d %H:%M"):
+                    try:
+                        return datetime.datetime.strptime(dt, fmt).timestamp()
+                    except ValueError:
+                        continue
+    except Exception:
+        pass
+    return None
+
+
 def read_exif(path: str | Path) -> dict:
     """读取图片 EXIF，返回 中文标签 -> 字符串 字典（按拍摄信息排序）。"""
     path = str(path)

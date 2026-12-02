@@ -6,10 +6,12 @@
 """
 from __future__ import annotations
 
+import queue as qmod
 import threading
 import time
 from collections import deque
 
+import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import video
@@ -42,11 +44,19 @@ class VideoPlayer(QObject):
         self._last = None  # QImage
         self._clock_wall = 0.0
         self._clock_pts = 0.0
+        # 音频
+        self._audio_sink = None
+        self._audio_io = None
+        self._audio_q = qmod.Queue(maxsize=128)
+        self._audio_timer = QTimer(self)
+        self._audio_timer.setInterval(20)
+        self._audio_timer.timeout.connect(self._pump_audio)
 
     # ---------------- 公共接口 ----------------
     def load(self, meta, poster=None):
         """载入新视频（不自动播放）。poster 为可选的首帧预览 QImage。"""
         self._cancel_playback()
+        self._stop_audio()
         self._meta = meta
         self._frame_dur = 1.0 / max(0.001, meta.get("fps") or 30.0)
         self._current = 0.0
@@ -63,6 +73,7 @@ class VideoPlayer(QObject):
         self._playing = True
         self._start_clock()
         self._start_stream(self._current)
+        self._start_audio(self._current)
         self._timer.start()
         self.stateChanged.emit(True)
 
@@ -72,6 +83,7 @@ class VideoPlayer(QObject):
         self._playing = False
         self._timer.stop()
         self._cancel_playback()
+        self._stop_audio()
         self.stateChanged.emit(False)
 
     def toggle(self):
@@ -87,9 +99,11 @@ class VideoPlayer(QObject):
             keep_playing = self._playing
         # 取消旧解码，避免旧位置的帧串入新画面（修复播放中跳转闪错帧）
         self._cancel_playback()
+        self._stop_audio()
         if keep_playing:
             self._start_clock()
             self._start_stream(t)
+            self._start_audio(t)
             self._timer.start()
         else:
             self._start_single_frame(t)
@@ -101,6 +115,7 @@ class VideoPlayer(QObject):
         self._playing = False
         self._timer.stop()
         self._cancel_playback()  # 取消旧解码，避免逐帧乱序闪帧
+        self._stop_audio()
         t = self._current + frames * self._frame_dur
         self._current = max(0.0, min(t, self._meta.get("duration") or t))
         self.positionChanged.emit(self._current)
@@ -111,6 +126,10 @@ class VideoPlayer(QObject):
         self._speed = max(0.05, min(16.0, mult))
         if self._playing:
             self._start_clock()
+            if abs(self._speed - 1.0) > 0.01:
+                self._stop_audio()
+            else:
+                self._start_audio(self._current)
 
     def speed(self) -> float:
         return self._speed
@@ -129,6 +148,7 @@ class VideoPlayer(QObject):
         self._playing = False
         self._timer.stop()
         self._cancel_playback()
+        self._stop_audio()
         self._meta = None
 
     # ---------------- 内部：时钟 ----------------
@@ -231,3 +251,96 @@ class VideoPlayer(QObject):
                     self.errorOccurred.emit(str(e))
 
         threading.Thread(target=run, daemon=True).start()
+
+    # ---------------- 音频 ----------------
+    def _start_audio(self, start_time):
+        self._stop_audio()
+        meta = self._meta
+        if not meta or not meta.get("has_audio") or meta.get("is_hdr"):
+            return
+        if abs(self._speed - 1.0) > 0.01:
+            return  # 非 1x 倍速静音
+        try:
+            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+        except Exception:
+            return
+        dev = QMediaDevices.defaultAudioOutput()
+        if dev is None or dev.isNull():
+            return
+        fmt = QAudioFormat()
+        fmt.setSampleRate(48000)
+        fmt.setChannelCount(2)
+        fmt.setSampleFormat(QAudioFormat.Int16)
+        try:
+            sink = QAudioSink(dev, fmt)
+        except Exception:
+            return
+        io = sink.start()
+        if io is None:
+            return
+        self._audio_sink = sink
+        self._audio_io = io
+        gen = self._gen
+
+        def loop():
+            try:
+                import av
+                from av.audio.resampler import AudioResampler
+                c = av.open(meta["path"])
+                astream = c.streams.audio[0] if c.streams.audio else None
+                if astream is None:
+                    return
+                tb = float(astream.time_base)
+                c.seek(int(start_time / tb), stream=astream)
+                resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
+                for frame in c.decode(astream):
+                    if gen != self._gen:
+                        return
+                    for rf in resampler.resample(frame):
+                        if gen != self._gen:
+                            return
+                        data = np.ascontiguousarray(rf.to_ndarray()).tobytes()
+                        while gen == self._gen:
+                            try:
+                                self._audio_q.put(data, timeout=0.2)
+                                break
+                            except qmod.Full:
+                                pass
+                c.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=loop, daemon=True).start()
+        self._audio_timer.start()
+
+    def _pump_audio(self):
+        sink = self._audio_sink
+        io = self._audio_io
+        if sink is None or io is None:
+            return
+        try:
+            free = sink.bytesFree()
+            while free > 4096:
+                try:
+                    data = self._audio_q.get_nowait()
+                except qmod.Empty:
+                    break
+                io.write(data)
+                free -= len(data)
+        except Exception:
+            pass
+
+    def _stop_audio(self):
+        self._audio_timer.stop()
+        try:
+            if self._audio_sink is not None:
+                self._audio_sink.stop()
+        except Exception:
+            pass
+        self._audio_sink = None
+        self._audio_io = None
+        while True:
+            try:
+                self._audio_q.get_nowait()
+            except qmod.Empty:
+                break

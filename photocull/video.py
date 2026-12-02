@@ -18,8 +18,20 @@ import numpy as np
 
 from .imageload import downscale_array
 
-FFMPEG = os.environ.get("PHOTOCULL_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
-FFPROBE = os.environ.get("PHOTOCULL_FFPROBE") or shutil.which("ffprobe") or "ffprobe"
+def _ffmpeg_path(name: str) -> str:
+    env = os.environ.get("PHOTOCULL_FFMPEG" if name == "ffmpeg" else "PHOTOCULL_FFPROBE")
+    if env:
+        return env
+    import sys
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    cand = base / f"{name}.exe"
+    if cand.exists():
+        return str(cand)
+    return shutil.which(name) or name
+
+
+FFMPEG = _ffmpeg_path("ffmpeg")
+FFPROBE = _ffmpeg_path("ffprobe")
 
 PLAYBACK_MAX_WIDTH = int(os.environ.get("PHOTOCULL_PLAYBACK_MAX", "1920"))
 POSTER_MAX_WIDTH = int(os.environ.get("PHOTOCULL_POSTER_MAX", "1280"))
@@ -74,10 +86,12 @@ def probe_video(path: str) -> dict:
                            r.stderr.decode("utf-8", "replace")[:200])
     data = json.loads(r.stdout.decode("utf-8", "replace"))
     v = None
+    has_audio = False
     for s in data.get("streams", []):
-        if s.get("codec_type") == "video":
+        if s.get("codec_type") == "video" and v is None:
             v = s
-            break
+        elif s.get("codec_type") == "audio":
+            has_audio = True
     if v is None:
         raise RuntimeError("文件中没有视频流")
     fmt = data.get("format", {})
@@ -102,6 +116,7 @@ def probe_video(path: str) -> dict:
         "fps": fps, "duration": duration, "nb_frames": nb_frames,
         "rotation": _parse_rotation(v.get("side_data_list")),
         "is_hdr": is_hdr,
+        "has_audio": has_audio,
     }
 
 
@@ -149,8 +164,8 @@ def build_color_filter(meta: dict, max_width: int | None = None) -> str:
 def _read_rgb_bytes_cli(path, meta, start_time, max_width=None):
     """启动一个顺序解码进程，返回 (proc, w, h, frame_bytes)。"""
     vf = build_color_filter(meta, max_width)
-    cmd = [FFMPEG, "-v", "error", "-ss", f"{start_time:.4f}", "-i", str(path),
-           "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo",
+    cmd = [FFMPEG, "-v", "error", "-hwaccel", "auto", "-ss", f"{start_time:.4f}",
+           "-i", str(path), "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo",
            "-pix_fmt", "rgb24", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,
@@ -184,8 +199,8 @@ def decode_frame_pyav(path, meta, t, max_width=None) -> np.ndarray | None:
 def decode_frame_cli(path, meta, t, max_width=None) -> np.ndarray | None:
     """HDR：FFmpeg CLI 单帧（zscale+tonemap）。"""
     vf = build_color_filter(meta, max_width)
-    cmd = [FFMPEG, "-v", "error", "-ss", f"{t:.4f}", "-i", str(path),
-           "-frames:v", "1", "-an", "-sn", "-dn", "-vf", vf,
+    cmd = [FFMPEG, "-v", "error", "-hwaccel", "auto", "-ss", f"{t:.4f}",
+           "-i", str(path), "-frames:v", "1", "-an", "-sn", "-dn", "-vf", vf,
            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
     r = _run(cmd)
     if r.returncode != 0:

@@ -9,6 +9,8 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import QApplication
 
+from photocull import crashlog
+from photocull.settings import CRASH_LOG
 from photocull.ui.mainwindow import MainWindow
 
 
@@ -69,6 +71,7 @@ def asset_path(name: str) -> Path:
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    crashlog.install(CRASH_LOG)
     app = QApplication([sys.argv[0]])
     app.setApplicationName("PhotoCull")
     app.setStyle("Fusion")
@@ -83,10 +86,11 @@ def main(argv=None):
                 "PhotoCull.1")
         except Exception:
             pass
-    win = MainWindow(max_memory=args.max_memory, preload=args.preload)
+    win = MainWindow(max_memory=args.max_memory, preload=args.preload,
+                     folder=args.folder)
     win.show()
-    if args.folder:
-        win.open_path(args.folder)
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(2000, win.check_updates)
     sys.exit(app.exec())
 
 

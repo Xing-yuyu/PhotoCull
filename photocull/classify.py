@@ -1,33 +1,26 @@
-"""快速分类：将文件移动到 废片 / 非正式 / 可用 三个同目录子文件夹。"""
+"""快速分类：将文件移动到（可自定义的）分类子文件夹，支持复制模式。"""
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
-# 按键编号 -> 分类键
-CLASS_KEYS = {1: "waste", 2: "informal", 3: "usable"}
-
-# 分类键 -> 文件夹名
-DEFAULT_NAMES = {
-    "waste": "废片",
-    "informal": "非正式",
-    "usable": "可用",
-}
+# 默认分类文件夹（键为数字 1..9）
+DEFAULT_FOLDERS = {"1": "废片", "2": "非正式", "3": "可用"}
 
 
 class Classifier:
-    """负责文件移动与撤销，不负责界面列表状态。"""
+    """负责文件移动/复制与撤销，不负责界面列表状态。"""
 
-    def __init__(self, names: dict | None = None):
-        self.names = dict(DEFAULT_NAMES)
-        if names:
-            self.names.update(names)
-        self.history: list[dict] = []  # {"src": str, "dst": str}
+    def __init__(self, folders: dict | None = None):
+        self.folders = dict(DEFAULT_FOLDERS)
+        if folders:
+            self.folders = {str(k): str(v) for k, v in folders.items() if str(v).strip()}
+        self.history: list[dict] = []  # {"src": str, "dst": str, "copy": bool}
 
-    def folder_name(self, key: str) -> str:
-        return self.names.get(key, key)
+    def folder_name(self, key) -> str:
+        return self.folders.get(str(key), str(key))
 
-    def target_dir(self, src_path: str | Path, key: str) -> Path:
+    def target_dir(self, src_path: str | Path, key) -> Path:
         src = Path(src_path)
         return src.parent / self.folder_name(key)
 
@@ -42,8 +35,8 @@ class Classifier:
                 return cand
             i += 1
 
-    def move_to(self, src_path: str | Path, key: str):
-        """移动文件到分类文件夹。返回 (新路径, 错误信息)。无操作时返回 (None, None)。"""
+    def move_to(self, src_path: str | Path, key, copy_mode: bool = False):
+        """移动/复制文件到分类文件夹。返回 (新路径, 错误信息)。无操作时返回 (None, None)。"""
         src = Path(src_path)
         name = self.folder_name(key)
         if src.parent.name == name:
@@ -52,8 +45,11 @@ class Classifier:
             target_dir = src.parent / name
             target_dir.mkdir(parents=True, exist_ok=True)
             dest = self._unique(target_dir / src.name)
-            shutil.move(str(src), str(dest))
-            self.history.append({"src": str(src), "dst": str(dest)})
+            if copy_mode:
+                shutil.copy2(str(src), str(dest))
+            else:
+                shutil.move(str(src), str(dest))
+            self.history.append({"src": str(src), "dst": str(dest), "copy": copy_mode})
             return str(dest), None
         except OSError as e:
             return None, str(e)
@@ -70,6 +66,10 @@ class Classifier:
         try:
             src.parent.mkdir(parents=True, exist_ok=True)
             restored = self._unique(src)
+            if rec.get("copy"):
+                # 复制模式撤销 = 删除副本
+                dst.unlink()
+                return str(src), None
             shutil.move(str(dst), str(restored))
             return str(restored), None
         except OSError as e:

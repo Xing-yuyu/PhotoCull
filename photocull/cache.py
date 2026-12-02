@@ -5,13 +5,14 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 from queue import PriorityQueue
 
 from PySide6.QtCore import QObject, Signal
 
-from . import formats, imageload, video
+from . import formats, imageload, thumbcache, video
 from .imgutil import np_to_qimage, qimage_nbytes
 
 
@@ -110,6 +111,13 @@ class Preloader(QObject):
             self._meta_cache[path] = m
         return m
 
+    @staticmethod
+    def _stat(path):
+        try:
+            return os.stat(path)
+        except OSError:
+            return None
+
     def _run(self):
         while True:
             pri, _seq, kind, path = self._q.get()
@@ -122,6 +130,12 @@ class Preloader(QObject):
                 if kind == "image":
                     if self._cache.contains(path):
                         continue
+                    # RAW：先发内嵌 JPEG 预览（快速），后台再解码完整 RAW
+                    if formats.is_raw(path):
+                        fast = imageload.load_raw_preview(path)
+                        if fast is not None:
+                            self.imageReady.emit(path, fast,
+                                                 {"preview": True, "category": "raw"})
                     img, info = imageload.load_image(path)
                     if img is not None:
                         self._cache.put(path, img)
@@ -129,6 +143,11 @@ class Preloader(QObject):
                     else:
                         self.failed.emit(path, info.get("error", "解码失败"))
                 elif kind == "thumb":
+                    stat = self._stat(path)
+                    cached = thumbcache.load(path, stat) if stat else None
+                    if cached is not None:
+                        self.thumbReady.emit(path, cached)
+                        continue
                     if formats.category(path) == "video":
                         meta = self._meta(path)
                         arr = video.decode_single_frame(path, meta, 0.0, 256)
@@ -137,6 +156,8 @@ class Preloader(QObject):
                         img = imageload.load_thumbnail(path)
                     if img is not None:
                         self.thumbReady.emit(path, img)
+                        if stat:
+                            thumbcache.save(path, stat, img)
                 elif kind == "poster":
                     meta = self._meta(path)
                     arr = video.decode_single_frame(path, meta, 0.0,
