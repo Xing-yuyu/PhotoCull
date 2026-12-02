@@ -66,6 +66,7 @@ class VideoPlayer(QObject):
         self._audio_sink = None
         self._audio_io = None
         self._audio_q = qmod.Queue(maxsize=128)
+        self._audio_gen = 0
         self._audio_timer = QTimer(self)
         self._audio_timer.setInterval(20)
         self._audio_timer.timeout.connect(self._pump_audio)
@@ -303,7 +304,7 @@ class VideoPlayer(QObject):
             return
         self._audio_sink = sink
         self._audio_io = io
-        gen = self._gen
+        gen = self._audio_gen
         af = _atempo_chain(self._speed)  # 变速不变调
 
         def loop():
@@ -315,11 +316,11 @@ class VideoPlayer(QObject):
                                         stderr=subprocess.DEVNULL,
                                         stdin=subprocess.DEVNULL,
                                         creationflags=_NO_WINDOW)
-                while gen == self._gen:
+                while gen == self._audio_gen:
                     chunk = proc.stdout.read(16384)
                     if not chunk:
                         break
-                    while gen == self._gen:
+                    while gen == self._audio_gen:
                         try:
                             self._audio_q.put(chunk, timeout=0.2)
                             break
@@ -353,6 +354,7 @@ class VideoPlayer(QObject):
             pass
 
     def _stop_audio(self):
+        self._audio_gen += 1  # 使旧音频解码线程失效，避免新旧音频交错
         self._audio_timer.stop()
         try:
             if self._audio_sink is not None:

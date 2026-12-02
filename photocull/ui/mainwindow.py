@@ -232,6 +232,10 @@ class MainWindow(QMainWindow):
         self._burst_mode = False
         self._burst_groups: list[list[int]] = []
         self._burst_of: dict[int, int] = {}
+        self._thumbs_done: set[str] = set()
+        _pm = QPixmap(96, 96)
+        _pm.fill(QColor(55, 55, 60))
+        self._placeholder_icon = QIcon(_pm)
 
         self.cache = ImageCache(budget_bytes=self.max_memory)
         self.meta_cache: dict[str, dict] = {}
@@ -583,9 +587,11 @@ class MainWindow(QMainWindow):
         self.items = [it for it in self.all_items if self._matches_filter(it)]
         self._by_path = {str(it.path): i for i, it in enumerate(self.items)}
         self.filmstrip.clear()
+        self._thumbs_done = set()
         for it in self.items:
             item = QListWidgetItem(self._strip_text(it))
             self._style_strip_item(item, it)
+            item.setIcon(self._placeholder_icon)  # 占位图标，保证可点击
             self.filmstrip.addItem(item)
         if not self.items:
             self.index = -1
@@ -778,8 +784,7 @@ class MainWindow(QMainWindow):
         tlo = max(0, self.index - 30)
         thi = min(n, self.index + 31)
         for j in range(tlo, thi):
-            it = self.filmstrip.item(j)
-            if it is not None and it.icon().isNull():
+            if self.items[j].path not in self._thumbs_done:
                 self.preloader.submit_thumb(10 + abs(j - self.index), self.items[j].path)
 
     # ---------------- 信号处理 ----------------
@@ -866,12 +871,13 @@ class MainWindow(QMainWindow):
         if idx is None or not (0 <= idx < self.filmstrip.count()):
             return
         it = self.filmstrip.item(idx)
-        if it is None or not it.icon().isNull():
+        if it is None:
             return
         pm = QPixmap.fromImage(img)
         if pm.width() > 96 or pm.height() > 96:
             pm = pm.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         it.setIcon(QIcon(pm))
+        self._thumbs_done.add(path)
 
     # ---------------- 分类 / 撤销 / 删除 ----------------
     def classify(self, key: int):

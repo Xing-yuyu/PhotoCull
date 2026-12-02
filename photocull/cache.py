@@ -123,9 +123,11 @@ class Preloader(QObject):
             pri, _seq, kind, path = self._q.get()
             if kind == "__stop__" or self._stop_evt.is_set():
                 break
-            with self._lock:
-                if path not in self._wanted:
-                    continue
+            if pri > 0:
+                # 预加载邻居（priority>0）受 wanted 门控；当前项（priority 0）始终处理
+                with self._lock:
+                    if path not in self._wanted:
+                        continue
             try:
                 if kind == "image":
                     if self._cache.contains(path):
