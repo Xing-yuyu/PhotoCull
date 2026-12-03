@@ -62,9 +62,13 @@ def _srgb_to_lin(x: np.ndarray) -> np.ndarray:
 def _dng_manual_decode(path, raw) -> np.ndarray | None:
     """Flat DNG 手动色彩管线。
 
-    用内嵌 JPEG（相机正确的渲染）作校准基准，最小二乘反解 raw->线性sRGB 的
-    3x3 矩阵，再套到全分辨率 raw 上，从而匹配相机/PS 的观感。
+    固定用 DNG 的 ColorMatrix2（camera->sRGB，提供正确的饱和度），再对
+    内嵌 JPEG（相机正确渲染）拟合 3 个对角白平衡增益，套到全分辨率 raw 上。
+    只拟合 3 个增益（良态），不做病态的全 3x3 最小二乘，避免红变灰。
     """
+    M = _dng_cam_to_srgb_matrix(path)
+    if M is None:
+        return None
     arr = raw.postprocess(output_color=rawpy.ColorSpace.raw,
                           no_auto_bright=True, output_bps=16)
     if arr.ndim != 3 or arr.shape[2] < 3:
@@ -73,30 +77,33 @@ def _dng_manual_decode(path, raw) -> np.ndarray | None:
     arr = np.clip(arr, 0.0, None)
     H, W = arr.shape[:2]
 
+    trim = None
     jpeg = load_raw_thumb_array(path)
     if jpeg is not None and jpeg.shape[0] > 2 and jpeg.shape[1] > 2:
         try:
             th, tw = jpeg.shape[:2]
             ys = np.clip((np.arange(th) * (H / th)).astype(int), 0, H - 1)
             xs = np.clip((np.arange(tw) * (W / tw)).astype(int), 0, W - 1)
-            small = arr[np.ix_(ys, xs)].reshape(-1, 3)
-            target = _srgb_to_lin(jpeg.astype(np.float32) / 255.0).reshape(-1, 3)
-            M, *_ = np.linalg.lstsq(small, target, rcond=None)
-            if np.all(np.isfinite(M)) and np.abs(M).max() < 1e4:
-                out = arr.reshape(-1, 3) @ M
-                out = _srgb_gamma(np.clip(out, 0, None)).reshape(H, W, 3)
-                return np.clip(out * 255.0, 0, 255).astype(np.uint8)
+            Xs = arr[np.ix_(ys, xs)].reshape(-1, 3)
+            Ys = _srgb_to_lin(jpeg.astype(np.float32) / 255.0).reshape(-1, 3)
+            Zs = Xs @ M.T
+            trim = np.array([
+                float(np.dot(Ys[:, k], Zs[:, k]) / max(float(np.dot(Zs[:, k], Zs[:, k])), 1e-6))
+                for k in range(3)
+            ], dtype=np.float32)
+            if not np.all(np.isfinite(trim)) or float(np.abs(trim).max()) > 1e4:
+                trim = None
         except Exception:
-            pass
+            trim = None
 
-    # 回退：CM2 矩阵 + 自动亮度
-    M = _dng_cam_to_srgb_matrix(path)
-    if M is None:
-        return None
     out = (arr.reshape(-1, 3) @ M.T).reshape(H, W, 3)
-    pv = float(np.percentile(out[:, :, 1], 99.0))
-    scale = float(np.clip(0.95 / max(pv, 1e-6), 0.25, 16.0))
-    out = _srgb_gamma(out * scale)
+    if trim is not None:
+        out = out * trim
+    else:
+        # 回退：自动亮度
+        pv = float(np.percentile(out[:, :, 1], 99.0))
+        out = out * float(np.clip(0.95 / max(pv, 1e-6), 0.25, 16.0))
+    out = _srgb_gamma(np.clip(out, 0.0, None))
     return np.clip(out * 255.0, 0, 255).astype(np.uint8)
 
 
