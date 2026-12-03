@@ -440,8 +440,7 @@ class MainWindow(QMainWindow):
         self._act_filter.setCurrentIndex(filter_map.get(s.get("filter", "all"), 0))
         self.viewer.set_grid(s.get("grid", False), s.get("grid_type", "thirds"))
         self.viewer.set_loupe(s.get("loupe", False))
-        if s.get("histogram", False):
-            self.hist_dlg.show()
+        # 直方图窗口不在启动时自动打开，避免每次启动都弹窗
         if s.get("clip_warning", False):
             self.viewer.set_clip_overlay(self._build_clip_overlay(self.viewer.image()))
         w = s.get("window", {})

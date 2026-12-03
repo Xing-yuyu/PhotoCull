@@ -30,18 +30,9 @@ def load_image(path: str | Path):
             "color": "sRGB", "category": cat}
 
     if cat == "raw":
-        # TODO(待做): DJI Flat DNG 完整解码色彩待校准（libraw 读不到色彩矩阵）
-        # 暂时用内嵌 JPEG 预览显示（相机已渲染，色彩正确）
-        if Path(path).suffix.lower() == ".dng":
-            arr = rawdecode.load_raw_thumb_array(path)
-            if arr is not None:
-                info["width"], info["height"] = arr.shape[1], arr.shape[0]
-                info["format"] = "DNG (内嵌预览)"
-                info["color"] = "sRGB · JPEG预览"
-                return np_to_qimage(np.ascontiguousarray(arr)), info
         arr = rawdecode.load_raw_array(path, wb=_wb)
         info["width"], info["height"] = arr.shape[1], arr.shape[0]
-        info["format"] = "RAW (libraw)"
+        info["format"] = "DNG (手动矩阵)" if Path(path).suffix.lower() == ".dng" else "RAW (libraw)"
         info["color"] = "sRGB · 相机白平衡"
         return np_to_qimage(arr), info
 
