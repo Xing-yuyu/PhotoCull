@@ -59,12 +59,22 @@ def _srgb_to_lin(x: np.ndarray) -> np.ndarray:
                     np.power((x + 0.055) / 1.055, 2.4))
 
 
+def _sat_matrix(s: float) -> np.ndarray:
+    """饱和度矩阵（Rec.709 亮度系数），s=1 不变，>1 提高饱和度，中性不变。"""
+    r, g, b = 0.2126, 0.7152, 0.0722
+    return np.array([
+        [r + (1 - r) * s, g - g * s, b - b * s],
+        [r - r * s, g + (1 - g) * s, b - b * s],
+        [r - r * s, g - g * s, b + (1 - b) * s],
+    ], dtype=np.float32)
+
+
 def _dng_manual_decode(path, raw) -> np.ndarray | None:
     """Flat DNG 手动色彩管线。
 
-    固定用 DNG 的 ColorMatrix2（camera->sRGB，提供正确的饱和度），再对
-    内嵌 JPEG（相机正确渲染）拟合 3 个对角白平衡增益，套到全分辨率 raw 上。
-    只拟合 3 个增益（良态），不做病态的全 3x3 最小二乘，避免红变灰。
+    固定 ColorMatrix2（camera->sRGB）保证色相正确，再对内嵌 JPEG 拟合
+    3 个对角白平衡增益 + 1 个饱和度参数（网格搜索），套到全分辨率 raw 上。
+    只拟合 4 个参数（良态），避免病态的全 3x3 最小二乘导致红变灰/发灰。
     """
     M = _dng_cam_to_srgb_matrix(path)
     if M is None:
@@ -77,33 +87,41 @@ def _dng_manual_decode(path, raw) -> np.ndarray | None:
     arr = np.clip(arr, 0.0, None)
     H, W = arr.shape[:2]
 
-    trim = None
+    s_best = 1.4
+    wb = None
     jpeg = load_raw_thumb_array(path)
     if jpeg is not None and jpeg.shape[0] > 2 and jpeg.shape[1] > 2:
         try:
             th, tw = jpeg.shape[:2]
             ys = np.clip((np.arange(th) * (H / th)).astype(int), 0, H - 1)
             xs = np.clip((np.arange(tw) * (W / tw)).astype(int), 0, W - 1)
-            Xs = arr[np.ix_(ys, xs)].reshape(-1, 3)
-            Ys = _srgb_to_lin(jpeg.astype(np.float32) / 255.0).reshape(-1, 3)
-            Zs = Xs @ M.T
-            trim = np.array([
-                float(np.dot(Ys[:, k], Zs[:, k]) / max(float(np.dot(Zs[:, k], Zs[:, k])), 1e-6))
-                for k in range(3)
-            ], dtype=np.float32)
-            if not np.all(np.isfinite(trim)) or float(np.abs(trim).max()) > 1e4:
-                trim = None
+            Z = arr[np.ix_(ys, xs)].reshape(-1, 3) @ M.T
+            Y = _srgb_to_lin(jpeg.astype(np.float32) / 255.0).reshape(-1, 3)
+            best = None
+            for s in (1.0, 1.15, 1.3, 1.45, 1.6, 1.8, 2.0):
+                S = _sat_matrix(s)
+                A = np.zeros((len(Z) * 3, 3), dtype=np.float32)
+                for j in range(3):
+                    for k in range(3):
+                        A[j::3, k] = Z[:, k] * S[j, k]
+                wb_s, *_ = np.linalg.lstsq(A, Y.reshape(-1), rcond=None)
+                out = (Z * wb_s) @ S.T
+                resid = float(np.abs(out - Y).mean())
+                if best is None or resid < best[0]:
+                    best = (resid, s, wb_s.astype(np.float32))
+            if best is not None:
+                _, s_best, wb = best
         except Exception:
-            trim = None
+            wb = None
 
-    out = (arr.reshape(-1, 3) @ M.T).reshape(H, W, 3)
-    if trim is not None:
-        out = out * trim
+    S = _sat_matrix(s_best)
+    Zf = arr.reshape(-1, 3) @ M.T
+    if wb is not None:
+        Zf = Zf * wb
     else:
-        # 回退：自动亮度
-        pv = float(np.percentile(out[:, :, 1], 99.0))
-        out = out * float(np.clip(0.95 / max(pv, 1e-6), 0.25, 16.0))
-    out = _srgb_gamma(np.clip(out, 0.0, None))
+        pv = float(np.percentile(Zf[:, 1], 99.0))
+        Zf = Zf * float(np.clip(0.95 / max(pv, 1e-6), 0.25, 16.0))
+    out = _srgb_gamma(np.clip(Zf @ S.T, 0.0, None)).reshape(H, W, 3)
     return np.clip(out * 255.0, 0, 255).astype(np.uint8)
 
 
