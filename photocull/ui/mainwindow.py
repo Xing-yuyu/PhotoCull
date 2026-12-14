@@ -886,6 +886,9 @@ class MainWindow(QMainWindow):
             return  # 未定义的分类文件夹，忽略该键
         item = self.items[self.index]
         self.player.stop()
+        # 记录下一个/上一个文件路径，用于分类后跳转（删除当前项后定位到下一张）
+        nxt = self.items[self.index + 1].path if self.index + 1 < len(self.items) else None
+        prv = self.items[self.index - 1].path if self.index > 0 else None
         newpath = None
         err = None
         tries = 12 if item.is_video else 1
@@ -914,7 +917,7 @@ class MainWindow(QMainWindow):
         else:
             # 复制模式：原文件保留，仅从列表移除（可撤销恢复条目）
             self.all_items.remove(item)
-        self._rebuild_view()
+        self._rebuild_view(keep_index=False)
         folder = self.classifier.folder_name(key)
         self._set_status(f"{item.name}  →  {folder}/")
         if not self.items:
@@ -922,8 +925,13 @@ class MainWindow(QMainWindow):
             self._show_done()
             self._status_time.setText("")
             return
-        if self.index >= len(self.items):
-            self.index = len(self.items) - 1
+        # 定位到下一张（删除的是最后一张则上一张）
+        if nxt and nxt in self._by_path:
+            self.index = self._by_path[nxt]
+        elif prv and prv in self._by_path:
+            self.index = self._by_path[prv]
+        else:
+            self.index = 0
         self.go_to(self.index)
 
     def undo(self):

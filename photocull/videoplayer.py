@@ -67,6 +67,8 @@ class VideoPlayer(QObject):
         self._audio_io = None
         self._audio_q = qmod.Queue(maxsize=128)
         self._audio_gen = 0
+        self._audio_written = 0
+        self._audio_start_time = 0.0
         self._audio_timer = QTimer(self)
         self._audio_timer.setInterval(20)
         self._audio_timer.timeout.connect(self._pump_audio)
@@ -299,11 +301,14 @@ class VideoPlayer(QObject):
             sink = QAudioSink(dev, fmt)
         except Exception:
             return
+        sink.setBufferSize(192000)  # 约 1 秒缓冲，减少抖动
         io = sink.start()
         if io is None:
             return
         self._audio_sink = sink
         self._audio_io = io
+        self._audio_written = 0
+        self._audio_start_time = start_time
         gen = self._audio_gen
         af = _atempo_chain(self._speed)  # 变速不变调
 
@@ -342,6 +347,10 @@ class VideoPlayer(QObject):
         if sink is None or io is None:
             return
         try:
+            # A/V 同步：音频不应领先画面太多（进度比画面快时暂停写入等视频）
+            audio_pos = self._audio_start_time + (self._audio_written / 192000.0) * self._speed
+            if audio_pos > self._current + 0.15:
+                return
             free = sink.bytesFree()
             while free > 4096:
                 try:
@@ -349,6 +358,7 @@ class VideoPlayer(QObject):
                 except qmod.Empty:
                     break
                 io.write(data)
+                self._audio_written += len(data)
                 free -= len(data)
         except Exception:
             pass
