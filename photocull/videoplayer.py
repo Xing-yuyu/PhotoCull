@@ -347,10 +347,15 @@ class VideoPlayer(QObject):
         if sink is None or io is None:
             return
         try:
-            # A/V 同步：音频不应领先画面太多（进度比画面快时暂停写入等视频）
-            audio_pos = self._audio_start_time + (self._audio_written / 192000.0) * self._speed
-            if audio_pos > self._current + 0.15:
-                return
+            # A/V 同步：用「实际已播放」位置对比画面，不把缓冲计入，避免误判导致周期性卡顿
+            played = 0.0
+            try:
+                played = sink.processedUSecs() / 1e6  # 输出时间轴（秒）
+            except Exception:
+                pass
+            played_source = self._audio_start_time + played * self._speed
+            if played_source > self._current + 0.2:
+                return  # 音频确实领先画面时才暂停，等视频追上
             free = sink.bytesFree()
             while free > 4096:
                 try:
@@ -358,7 +363,6 @@ class VideoPlayer(QObject):
                 except qmod.Empty:
                     break
                 io.write(data)
-                self._audio_written += len(data)
                 free -= len(data)
         except Exception:
             pass
