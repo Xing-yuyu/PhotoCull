@@ -763,6 +763,12 @@ class MainWindow(QMainWindow):
         for j in range(lo, hi):
             paths.add(str(self.items[j].path))
         self.preloader.set_wanted(paths)
+        if self.settings.get("prune_cache", True):
+            # 及时清理预加载范围外的缓存，减少内存占用
+            self.cache.prune(paths)
+            for p in list(self.posters.keys()):
+                if p not in paths:
+                    self.posters.pop(p, None)
 
     def _preload_neighbors(self):
         self._update_wanted()
@@ -1394,6 +1400,11 @@ class MainWindow(QMainWindow):
         behind.setValue(self.preload_behind)
         form.addRow(i18n.t("向前预加载", "Preload ahead"), ahead)
         form.addRow(i18n.t("向后预加载", "Preload behind"), behind)
+        prune_cb = QComboBox()
+        prune_cb.addItem(i18n.t("开启", "On"), True)
+        prune_cb.addItem(i18n.t("关闭", "Off"), False)
+        prune_cb.setCurrentIndex(0 if self.settings.get("prune_cache", True) else 1)
+        form.addRow(i18n.t("自动清理范围外缓存", "Auto-prune cache"), prune_cb)
         upd = QComboBox()
         upd.addItem(i18n.t("开启", "On"), True)
         upd.addItem(i18n.t("关闭", "Off"), False)
@@ -1430,6 +1441,7 @@ class MainWindow(QMainWindow):
         self.preload_behind = behind.value()
         self.settings.set("preload_ahead", ahead.value())
         self.settings.set("preload_behind", behind.value())
+        self.settings.set("prune_cache", bool(prune_cb.currentData()))
         self.settings.set("check_updates", bool(upd.currentData()))
         names = [s.strip() for s in folders_edit.text().split(",")]
         folders = {str(i + 1): (names[i] if i < len(names) else "")

@@ -24,6 +24,7 @@ DEFAULTS = {
     "language": "zh",            # zh | en
     "preload_ahead": 100,        # 向前预加载数量
     "preload_behind": 30,        # 向后预加载数量（优先向前）
+    "prune_cache": True,         # 及时清理预加载范围外的缓存，减少内存占用
     "max_memory": None,          # None = 无限制
     "playback_max": 1920,        # 播放解码宽度上限（低清代理）
     "sort": "name",              # name | date | size | mtime

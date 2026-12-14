@@ -61,6 +61,15 @@ class ImageCache:
         self._store.clear()
         self._used = 0
 
+    def prune(self, keep):
+        """清理不在 keep 集合中的缓存项（用于释放预加载范围外的内存）。"""
+        for path in list(self._store.keys()):
+            if path not in keep:
+                self.remove(path)
+
+    def keys(self):
+        return list(self._store.keys())
+
 
 class Preloader(QObject):
     imageReady = Signal(str, object, object)  # path, QImage, info
