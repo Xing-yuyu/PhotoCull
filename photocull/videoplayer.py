@@ -68,6 +68,7 @@ class VideoPlayer(QObject):
         self._audio_io = None
         self._audio_proc = None
         self._audio_gen = 0
+        self._audio_suspended = False
 
     # ---------------- 公共接口 ----------------
     def load(self, meta, poster=None):
@@ -90,7 +91,15 @@ class VideoPlayer(QObject):
         self._playing = True
         self._start_clock()
         self._start_stream(self._current)
-        self._start_audio(self._current)
+        if self._audio_suspended and self._audio_sink is not None:
+            # 暂停后恢复：直接继续声卡，避免重新启动 ffmpeg 造成的延迟
+            try:
+                self._audio_sink.resume()
+            except Exception:
+                self._start_audio(self._current)
+            self._audio_suspended = False
+        else:
+            self._start_audio(self._current)
         self._timer.start()
         self.stateChanged.emit(True)
 
@@ -102,7 +111,7 @@ class VideoPlayer(QObject):
         # 精确记录暂停位置，避免继续播放时回帧
         self._current = self._expected_position()
         self._cancel_playback()
-        self._stop_audio()
+        self._suspend_audio()
         self.stateChanged.emit(False)
 
     def _expected_position(self) -> float:
@@ -346,8 +355,18 @@ class VideoPlayer(QObject):
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _suspend_audio(self):
+        """暂停时挂起声卡（保留音频管线与缓冲），恢复时用 resume() 立即出声。"""
+        try:
+            if self._audio_sink is not None:
+                self._audio_sink.suspend()
+                self._audio_suspended = True
+        except Exception:
+            pass
+
     def _stop_audio(self):
         self._audio_gen += 1  # 使旧音频线程失效
+        self._audio_suspended = False
         proc = self._audio_proc
         self._audio_proc = None
         if proc is not None:
