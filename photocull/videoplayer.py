@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import queue as qmod
 import subprocess
 import threading
 import time
@@ -24,8 +23,10 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def _atempo_chain(speed: float) -> str:
-    """atempo 滤波链：变速不变调（音高不变）。"""
+    """atempo 滤波链：变速不变调（音高不变）。1x 时返回空串（跳过 atempo）。"""
     speed = max(0.05, min(16.0, speed))
+    if abs(speed - 1.0) < 0.01:
+        return ""
     parts = []
     s = speed
     while s > 2.0:
@@ -65,14 +66,8 @@ class VideoPlayer(QObject):
         # 音频
         self._audio_sink = None
         self._audio_io = None
-        self._audio_q = qmod.Queue(maxsize=128)
+        self._audio_proc = None
         self._audio_gen = 0
-        self._audio_written = 0
-        self._audio_start_time = 0.0
-        self._audio_eof = False
-        self._audio_timer = QTimer(self)
-        self._audio_timer.setInterval(20)
-        self._audio_timer.timeout.connect(self._pump_audio)
 
     # ---------------- 公共接口 ----------------
     def load(self, meta, poster=None):
@@ -111,24 +106,7 @@ class VideoPlayer(QObject):
         self.stateChanged.emit(False)
 
     def _expected_position(self) -> float:
-        ac = self._audio_clock()
-        if ac is not None:
-            return ac
         return self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
-
-    def _audio_clock(self):
-        """音频主时钟：返回声卡实际已播放到的源时间（秒）；无效时返回 None。"""
-        sink = self._audio_sink
-        if sink is None:
-            return None
-        try:
-            played = sink.processedUSecs() / 1e6  # 输出时间轴（秒）
-        except Exception:
-            return None
-        # 音频已播完（解码结束且缓冲已放完）则不再作为主时钟，避免视频卡在末尾
-        if self._audio_eof and played >= self._audio_written / 192000.0 - 0.05:
-            return None
-        return self._audio_start_time + played * self._speed
 
     def toggle(self):
         self.pause() if self._playing else self.play()
@@ -200,12 +178,7 @@ class VideoPlayer(QObject):
     def _on_tick(self):
         if not self._playing:
             return
-        # 主时钟：优先用音频声卡时钟，无音频/音频结束时退回墙钟
-        ac = self._audio_clock()
-        if ac is not None:
-            expected = ac
-        else:
-            expected = self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
+        expected = self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
         got = None
         eof = False
         with self._cv:
@@ -324,71 +297,64 @@ class VideoPlayer(QObject):
             sink = QAudioSink(dev, fmt)
         except Exception:
             return
-        sink.setBufferSize(192000)  # 约 1 秒缓冲，减少抖动
+        sink.setBufferSize(192000)  # 约 1 秒缓冲
         io = sink.start()
         if io is None:
             return
         self._audio_sink = sink
         self._audio_io = io
-        self._audio_written = 0
-        self._audio_eof = False
-        self._audio_start_time = start_time
         gen = self._audio_gen
-        af = _atempo_chain(self._speed)  # 变速不变调
+        af = _atempo_chain(self._speed)
 
-        def loop():
+        def run():
+            cmd = [video.FFMPEG, "-v", "error", "-ss", f"{start_time:.4f}",
+                   "-i", meta["path"], "-vn", "-sn", "-dn"]
+            if af:
+                cmd += ["-af", af]
+            cmd += ["-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]
+            proc = None
             try:
-                cmd = [video.FFMPEG, "-v", "error", "-ss", f"{start_time:.4f}",
-                       "-i", meta["path"], "-vn", "-sn", "-dn", "-af", af,
-                       "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL,
                                         stdin=subprocess.DEVNULL,
                                         creationflags=_NO_WINDOW)
+                self._audio_proc = proc
+                # 独立线程：边读 ffmpeg 输出边写入声卡，声卡按 48kHz 自然节流，
+                # 不受 UI 线程抖动影响，避免周期欠载卡顿。
                 while gen == self._audio_gen:
                     chunk = proc.stdout.read(16384)
                     if not chunk:
                         break
-                    while gen == self._audio_gen:
+                    off = 0
+                    while off < len(chunk) and gen == self._audio_gen:
                         try:
-                            self._audio_q.put(chunk, timeout=0.2)
-                            break
-                        except qmod.Full:
-                            pass
-                if gen == self._audio_gen:
-                    self._audio_eof = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                            n = io.write(chunk[off:off + 8192])
+                        except Exception:
+                            return
+                        if n is None or n <= 0:
+                            time.sleep(0.002)
+                            continue
+                        off += n
             except Exception:
                 pass
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
 
-        threading.Thread(target=loop, daemon=True).start()
-        self._audio_timer.start()
-
-    def _pump_audio(self):
-        sink = self._audio_sink
-        io = self._audio_io
-        if sink is None or io is None:
-            return
-        try:
-            # 音频连续写入，不再做粗暴的暂停同步（音频即主时钟，视频跟随音频）
-            free = sink.bytesFree()
-            while free > 4096:
-                try:
-                    data = self._audio_q.get_nowait()
-                except qmod.Empty:
-                    break
-                io.write(data)
-                self._audio_written += len(data)
-                free -= len(data)
-        except Exception:
-            pass
+        threading.Thread(target=run, daemon=True).start()
 
     def _stop_audio(self):
-        self._audio_gen += 1  # 使旧音频解码线程失效，避免新旧音频交错
-        self._audio_timer.stop()
+        self._audio_gen += 1  # 使旧音频线程失效
+        proc = self._audio_proc
+        self._audio_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         try:
             if self._audio_sink is not None:
                 self._audio_sink.stop()
@@ -396,8 +362,3 @@ class VideoPlayer(QObject):
             pass
         self._audio_sink = None
         self._audio_io = None
-        while True:
-            try:
-                self._audio_q.get_nowait()
-            except qmod.Empty:
-                break
