@@ -69,6 +69,7 @@ class VideoPlayer(QObject):
         self._audio_gen = 0
         self._audio_written = 0
         self._audio_start_time = 0.0
+        self._audio_eof = False
         self._audio_timer = QTimer(self)
         self._audio_timer.setInterval(20)
         self._audio_timer.timeout.connect(self._pump_audio)
@@ -110,7 +111,24 @@ class VideoPlayer(QObject):
         self.stateChanged.emit(False)
 
     def _expected_position(self) -> float:
+        ac = self._audio_clock()
+        if ac is not None:
+            return ac
         return self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
+
+    def _audio_clock(self):
+        """音频主时钟：返回声卡实际已播放到的源时间（秒）；无效时返回 None。"""
+        sink = self._audio_sink
+        if sink is None:
+            return None
+        try:
+            played = sink.processedUSecs() / 1e6  # 输出时间轴（秒）
+        except Exception:
+            return None
+        # 音频已播完（解码结束且缓冲已放完）则不再作为主时钟，避免视频卡在末尾
+        if self._audio_eof and played >= self._audio_written / 192000.0 - 0.05:
+            return None
+        return self._audio_start_time + played * self._speed
 
     def toggle(self):
         self.pause() if self._playing else self.play()
@@ -182,7 +200,12 @@ class VideoPlayer(QObject):
     def _on_tick(self):
         if not self._playing:
             return
-        expected = self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
+        # 主时钟：优先用音频声卡时钟，无音频/音频结束时退回墙钟
+        ac = self._audio_clock()
+        if ac is not None:
+            expected = ac
+        else:
+            expected = self._clock_pts + (time.monotonic() - self._clock_wall) * self._speed
         got = None
         eof = False
         with self._cv:
@@ -308,6 +331,7 @@ class VideoPlayer(QObject):
         self._audio_sink = sink
         self._audio_io = io
         self._audio_written = 0
+        self._audio_eof = False
         self._audio_start_time = start_time
         gen = self._audio_gen
         af = _atempo_chain(self._speed)  # 变速不变调
@@ -331,6 +355,8 @@ class VideoPlayer(QObject):
                             break
                         except qmod.Full:
                             pass
+                if gen == self._audio_gen:
+                    self._audio_eof = True
                 try:
                     proc.terminate()
                 except Exception:
@@ -347,15 +373,7 @@ class VideoPlayer(QObject):
         if sink is None or io is None:
             return
         try:
-            # A/V 同步：用「实际已播放」位置对比画面，不把缓冲计入，避免误判导致周期性卡顿
-            played = 0.0
-            try:
-                played = sink.processedUSecs() / 1e6  # 输出时间轴（秒）
-            except Exception:
-                pass
-            played_source = self._audio_start_time + played * self._speed
-            if played_source > self._current + 0.2:
-                return  # 音频确实领先画面时才暂停，等视频追上
+            # 音频连续写入，不再做粗暴的暂停同步（音频即主时钟，视频跟随音频）
             free = sink.bytesFree()
             while free > 4096:
                 try:
@@ -363,6 +381,7 @@ class VideoPlayer(QObject):
                 except qmod.Empty:
                     break
                 io.write(data)
+                self._audio_written += len(data)
                 free -= len(data)
         except Exception:
             pass
