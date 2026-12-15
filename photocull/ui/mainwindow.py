@@ -797,6 +797,7 @@ class MainWindow(QMainWindow):
         if self._is_video():
             self._base_arr = qimage_to_array(img)
             self._apply_adjust_and_display(img, is_frame=True)
+            self._update_histogram(img)
 
     def _apply_adjust_and_display(self, img, is_frame=False):
         adj = self._adjust
