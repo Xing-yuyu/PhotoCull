@@ -17,8 +17,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .imageload import downscale_array
-
 def _ffmpeg_path(name: str) -> str:
     env = os.environ.get("PHOTOCULL_FFMPEG" if name == "ffmpeg" else "PHOTOCULL_FFPROBE")
     if env:
@@ -80,6 +78,30 @@ def _parse_rotation(side_data) -> int:
     return 0
 
 
+def _parse_sar(v) -> tuple[int, int]:
+    """解析 sample_aspect_ratio（如 '4:3'），返回 (num, den)，默认 1:1。"""
+    s = v.get("sample_aspect_ratio") if isinstance(v, dict) else v
+    if not s:
+        return 1, 1
+    try:
+        s = str(s).strip()
+        if ":" in s:
+            a, b = s.split(":", 1)
+            num, den = int(a), int(b)
+        elif "/" in s:
+            a, b = s.split("/", 1)
+            num, den = int(a), int(b)
+        else:
+            from fractions import Fraction
+            fr = Fraction(float(s)).limit_denominator(10000)
+            num, den = fr.numerator, fr.denominator
+        if num > 0 and den > 0:
+            return num, den
+    except Exception:
+        pass
+    return 1, 1
+
+
 def probe_video(path: str) -> dict:
     r = _run([FFPROBE, "-v", "error", "-print_format", "json",
               "-show_streams", "-show_format", str(path)])
@@ -108,6 +130,7 @@ def probe_video(path: str) -> dict:
     nb_frames = int(nb) if nb is not None and str(nb).lstrip("-").isdigit() else 0
     transfer = v.get("color_transfer")
     is_hdr = transfer in ("smpte2084", "arib-std-b67")
+    sar_num, sar_den = _parse_sar(v)
     return {
         "path": str(path), "width": width, "height": height,
         "pix_fmt": v.get("pix_fmt"), "codec": v.get("codec_name"),
@@ -119,11 +142,16 @@ def probe_video(path: str) -> dict:
         "rotation": _parse_rotation(v.get("side_data_list")),
         "is_hdr": is_hdr,
         "has_audio": has_audio,
+        "sar_num": sar_num, "sar_den": sar_den,
     }
 
 
 def output_size(meta: dict, max_width: int | None = None) -> tuple[int, int]:
     w, h = meta["width"], meta["height"]
+    # 像素宽高比（SAR）校正：非方形像素 → 换算显示宽度（如 1440x1080 SAR4:3 → 1920x1080）
+    sar = meta.get("sar_num", 1) / max(1, meta.get("sar_den", 1))
+    if abs(sar - 1.0) > 1e-4:
+        w = max(2, round(w * sar))
     if max_width and w > max_width:
         h = max(2, round(h * max_width / w))
         h -= h % 2
@@ -149,8 +177,10 @@ def build_color_filter(meta: dict, max_width: int | None = None) -> str:
         "bt2020" if min_ in ("bt2020nc", "bt2020c") else "bt709")
 
     size = ""
-    if max_width and meta["width"] > max_width:
-        size = f"w={max_width}:h=-2:"
+    tw, th = output_size(meta, max_width)
+    if (tw, th) != (meta["width"], meta["height"]):
+        # 需要 SAR 校正或缩放：显式指定目标宽高（zscale 的 h=-2 会保持原比例，无法拉伸 SAR）
+        size = f"w={tw}:h={th}:"
 
     if meta.get("is_hdr"):
         # HDR -> 线性 bt709 -> 色调映射 -> bt709 sRGB
@@ -177,6 +207,18 @@ def _read_rgb_bytes_cli(path, meta, start_time, max_width=None):
     return proc, w, h, w * h * 3
 
 
+def _apply_display_size(arr, meta, max_width=None):
+    """把解码出的 RGB 数组调整到 SAR 校正 + 缩放后的显示尺寸。"""
+    tw, th = output_size(meta, max_width)
+    h, w = arr.shape[:2]
+    if w == tw and h == th:
+        return arr
+    from PIL import Image
+    img = Image.fromarray(arr)
+    img = img.resize((tw, th), Image.LANCZOS)
+    return np.asarray(img)
+
+
 def decode_frame_pyav(path, meta, t, max_width=None) -> np.ndarray | None:
     """SDR：PyAV 精确 seek 并解码单帧，返回 (H, W, 3) uint8 sRGB 数组。"""
     import av
@@ -188,8 +230,7 @@ def decode_frame_pyav(path, meta, t, max_width=None) -> np.ndarray | None:
         for frame in c.decode(vs):
             arr = frame.reformat(format="rgb24").to_ndarray(format="rgb24")
             arr = np.ascontiguousarray(arr).copy()
-            if max_width and meta["width"] > max_width:
-                arr = downscale_array(arr, max_width)
+            arr = _apply_display_size(arr, meta, max_width)
             c.close()
             return arr
         c.close()

@@ -67,6 +67,7 @@ class VideoPlayer(QObject):
         self._audio_sink = None
         self._audio_io = None
         self._audio_proc = None
+        self._audio_thread = None
         self._audio_gen = 0
         self._audio_suspended = False
 
@@ -353,7 +354,8 @@ class VideoPlayer(QObject):
                     except Exception:
                         pass
 
-        threading.Thread(target=run, daemon=True).start()
+        self._audio_thread = threading.Thread(target=run, daemon=True)
+        self._audio_thread.start()
 
     def _suspend_audio(self):
         """暂停时挂起声卡（保留音频管线与缓冲），恢复时用 resume() 立即出声。"""
@@ -379,5 +381,13 @@ class VideoPlayer(QObject):
                 self._audio_sink.stop()
         except Exception:
             pass
+        # 等待 writer 线程退出，避免 QAudioSink 内部线程被销毁时仍在运行
+        th = self._audio_thread
+        self._audio_thread = None
+        if th is not None and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.0)
+            except Exception:
+                pass
         self._audio_sink = None
         self._audio_io = None
