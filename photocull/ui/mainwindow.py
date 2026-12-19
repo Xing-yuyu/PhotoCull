@@ -440,6 +440,7 @@ class MainWindow(QMainWindow):
         self._act_filter.setCurrentIndex(filter_map.get(s.get("filter", "all"), 0))
         self.viewer.set_grid(s.get("grid", False), s.get("grid_type", "thirds"))
         self.viewer.set_loupe(s.get("loupe", False))
+        self.viewer.set_loupe_follow(s.get("loupe_follow", True))
         # 直方图窗口不在启动时自动打开，避免每次启动都弹窗
         if s.get("clip_warning", False):
             self.viewer.set_clip_overlay(self._build_clip_overlay(self.viewer.image()))
@@ -1406,6 +1407,11 @@ class MainWindow(QMainWindow):
         prune_cb.addItem(i18n.t("关闭", "Off"), False)
         prune_cb.setCurrentIndex(0 if self.settings.get("prune_cache", True) else 1)
         form.addRow(i18n.t("自动清理范围外缓存", "Auto-prune cache"), prune_cb)
+        loupe_follow_cb = QComboBox()
+        loupe_follow_cb.addItem(i18n.t("跟随鼠标", "Follow mouse"), True)
+        loupe_follow_cb.addItem(i18n.t("固定右上角", "Fixed corner"), False)
+        loupe_follow_cb.setCurrentIndex(0 if self.settings.get("loupe_follow", True) else 1)
+        form.addRow(i18n.t("放大镜位置", "Loupe position"), loupe_follow_cb)
         upd = QComboBox()
         upd.addItem(i18n.t("开启", "On"), True)
         upd.addItem(i18n.t("关闭", "Off"), False)
@@ -1443,6 +1449,8 @@ class MainWindow(QMainWindow):
         self.settings.set("preload_ahead", ahead.value())
         self.settings.set("preload_behind", behind.value())
         self.settings.set("prune_cache", bool(prune_cb.currentData()))
+        self.settings.set("loupe_follow", bool(loupe_follow_cb.currentData()))
+        self.viewer.set_loupe_follow(bool(loupe_follow_cb.currentData()))
         self.settings.set("check_updates", bool(upd.currentData()))
         names = [s.strip() for s in folders_edit.text().split(",")]
         folders = {str(i + 1): (names[i] if i < len(names) else "")

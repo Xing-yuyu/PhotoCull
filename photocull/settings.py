@@ -37,6 +37,7 @@ DEFAULTS = {
     "histogram": False,          # 直方图窗口
     "clip_warning": False,       # 过曝/欠曝警告
     "loupe": False,              # 局部放大镜
+    "loupe_follow": True,        # 放大镜跟随鼠标（否则固定在右上角）
     "burst_gap": 2.0,            # 连拍分组时间间隔（秒）
     "check_updates": True,
     "last_folder": "",

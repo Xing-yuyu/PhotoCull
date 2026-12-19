@@ -27,6 +27,7 @@ class MediaView(QWidget):
         self._grid_type = "thirds"
         self._clip_overlay: QImage | None = None
         self._loupe = False
+        self._loupe_follow = True
         self._mouse = QPointF(0, 0)
 
     # ---------------- 属性 ----------------
@@ -132,6 +133,10 @@ class MediaView(QWidget):
         self._loupe = enabled
         self.update()
 
+    def set_loupe_follow(self, enabled: bool):
+        self._loupe_follow = enabled
+        self.update()
+
     # ---------------- 缩放 ----------------
     def set_fit(self):
         self._fit = True
@@ -233,7 +238,20 @@ class MediaView(QWidget):
         src = src.intersected(QRectF(0, 0, self._image.width(), self._image.height()))
         if src.isEmpty():
             return
-        dst = QRectF(self.width() - size - 12, 12, src.width(), src.height())
+        if self._loupe_follow:
+            # 跟随鼠标：放大镜就近显示在鼠标旁，避免视线来回移动
+            mx, my = self._mouse.x(), self._mouse.y()
+            x = mx + 20
+            y = my + 20
+            if x + src.width() > self.width():
+                x = mx - 20 - src.width()
+            if y + src.height() > self.height():
+                y = my - 20 - src.height()
+            x = max(0, min(x, self.width() - src.width()))
+            y = max(0, min(y, self.height() - src.height()))
+            dst = QRectF(x, y, src.width(), src.height())
+        else:
+            dst = QRectF(self.width() - size - 12, 12, src.width(), src.height())
         p.setPen(QPen(QColor(255, 255, 255, 180), 2))
         p.setBrush(Qt.NoBrush)
         p.drawRect(dst)
