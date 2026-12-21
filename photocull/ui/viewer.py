@@ -231,27 +231,32 @@ class MediaView(QWidget):
         ic = self.image_coord_at(self._mouse)
         if ic is None or not self._image:
             return
-        size = 180
-        half = size // 2
-        src = QRectF(ic.x() - half, ic.y() - half, size, size)
+        box = 180.0                      # 显示框边长（屏幕像素）
+        # 放大镜倍率：相对当前画面放大 2 倍，且不低于 100%（实际像素）
+        ls = max(self.current_scale() * 2.0, 1.0)
+        sw = box / ls                    # 源区域边长（图像像素）
+        src = QRectF(ic.x() - sw / 2.0, ic.y() - sw / 2.0, sw, sw)
         # 裁剪到图像内
         src = src.intersected(QRectF(0, 0, self._image.width(), self._image.height()))
         if src.isEmpty():
             return
+        dw = src.width() * ls
+        dh = src.height() * ls
         if self._loupe_follow:
             # 跟随鼠标：放大镜就近显示在鼠标旁，避免视线来回移动
             mx, my = self._mouse.x(), self._mouse.y()
             x = mx + 20
             y = my + 20
-            if x + src.width() > self.width():
-                x = mx - 20 - src.width()
-            if y + src.height() > self.height():
-                y = my - 20 - src.height()
-            x = max(0, min(x, self.width() - src.width()))
-            y = max(0, min(y, self.height() - src.height()))
-            dst = QRectF(x, y, src.width(), src.height())
+            if x + dw > self.width():
+                x = mx - 20 - dw
+            if y + dh > self.height():
+                y = my - 20 - dh
+            x = max(0.0, min(x, self.width() - dw))
+            y = max(0.0, min(y, self.height() - dh))
         else:
-            dst = QRectF(self.width() - size - 12, 12, src.width(), src.height())
+            x = self.width() - dw - 12
+            y = 12.0
+        dst = QRectF(x, y, dw, dh)
         p.setPen(QPen(QColor(255, 255, 255, 180), 2))
         p.setBrush(Qt.NoBrush)
         p.drawRect(dst)
