@@ -81,6 +81,7 @@ def _fmt_date(epoch: float | None) -> str:
 class ScanWorker(QThread):
     batch = Signal(list)
     finished_scan = Signal()
+    error = Signal(str)
 
     def __init__(self, root, recursive=True):
         super().__init__()
@@ -92,8 +93,8 @@ class ScanWorker(QThread):
             files = formats.scan_folder(self.root, recursive=self.recursive)
             for i in range(0, len(files), 200):
                 self.batch.emit(files[i:i + 200])
-        except Exception:
-            pass
+        except Exception as e:
+            self.error.emit(str(e))
         self.finished_scan.emit()
 
 
@@ -242,6 +243,7 @@ class MainWindow(QMainWindow):
         self.classifier = Classifier(self.settings.get("folders"))
         self.player = VideoPlayer(self)
         self._scan_worker = None
+        self._scan_error = None
 
         self._build_ui()
         self._build_toolbar()
@@ -497,14 +499,24 @@ class MainWindow(QMainWindow):
         self.open_path(d)
 
     def open_path(self, path: str):
+        # 规范化路径：UNC/正反斜杠/尾部斜杠统一，避免网络共享路径识别失败
+        try:
+            path = str(Path(path))
+        except Exception:
+            pass
         self._set_status(i18n.t("正在扫描…", "Scanning…"))
         if self._scan_worker is not None:
             self._scan_worker.terminate()
+        self._scan_error = None
         self._scan_worker = ScanWorker(path, recursive=True)
         self._scan_worker.batch.connect(self._on_scan_batch)
         self._scan_worker.finished_scan.connect(self._on_scan_done)
+        self._scan_worker.error.connect(self._on_scan_error)
         self._reset_state()
         self._scan_worker.start()
+
+    def _on_scan_error(self, msg: str):
+        self._scan_error = msg
 
     def _reset_state(self):
         self.player.stop()
@@ -530,9 +542,15 @@ class MainWindow(QMainWindow):
 
     def _on_scan_done(self):
         if not self.all_items:
-            QMessageBox.information(self, i18n.t("提示", "Info"),
-                                    i18n.t("该文件夹下没有可预览的图片或视频", "No media found"))
-            self._set_status(i18n.t("无文件", "No files"))
+            if self._scan_error:
+                QMessageBox.warning(self, i18n.t("提示", "Info"),
+                                    i18n.t("无法访问该文件夹", "Cannot access folder")
+                                    + "：\n" + self._scan_error)
+                self._set_status(i18n.t("扫描失败", "Scan failed"))
+            else:
+                QMessageBox.information(self, i18n.t("提示", "Info"),
+                                        i18n.t("该文件夹下没有可预览的图片或视频", "No media found"))
+                self._set_status(i18n.t("无文件", "No files"))
             return
         self.settings.set("last_folder", self._current_folder())
         self.settings.save()

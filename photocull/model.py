@@ -19,7 +19,12 @@ class FileItem:
         p = Path(self.path)
         self.name = p.name
         self.dir = str(p.parent)
-        self.size = p.stat().st_size if p.exists() else 0
+        self.size = 0
+        try:
+            # 网络共享盘（UNC）上 stat 可能因网络波动失败，容错处理
+            self.size = p.stat().st_size
+        except OSError:
+            self.size = 0
 
     @property
     def is_video(self) -> bool:
